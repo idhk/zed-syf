@@ -1,9 +1,11 @@
 use crate::{
-    Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision,
-    decide_permission_for_path,
+    GlobalSkillFiles, Thread, ToolCallEventStream, ToolPermissionContext, ToolPermissionDecision,
+    decide_permission_for_path, path_matches_always_confirm,
 };
-use agent_client_protocol::schema as acp;
-use agent_skills::is_agents_skills_path;
+use agent_client_protocol::v2::schema as acp;
+use agent_skills::{
+    canonical_global_skills_dir, canonicalize_with_ancestors, is_agents_skills_path,
+};
 use anyhow::{Result, anyhow};
 use fs::Fs;
 use gpui::{App, Entity, Task, WeakEntity};
@@ -62,86 +64,20 @@ pub async fn canonicalize_worktree_roots<C: gpui::AppContext>(
     canonical_roots
 }
 
-/// Walks up ancestors of `path` to find the deepest one that exists on disk and
-/// can be canonicalized, then reattaches the remaining suffix components.
-///
-/// This is needed for paths where the leaf (or intermediate directories) don't
-/// exist yet but an ancestor may be a symlink. For example, when creating
-/// `.zed/settings.json` where `.zed` is a symlink to an external directory.
-///
-/// Note: intermediate directories *can* be symlinks (not just leaf entries),
-/// so we must walk the full ancestor chain. For example:
-///   `ln -s /external/config /project/.zed`
-/// makes `.zed` an intermediate symlink directory.
-async fn canonicalize_with_ancestors(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
-    let mut current: Option<&Path> = Some(path);
-    let mut suffix_components = Vec::new();
-    loop {
-        match current {
-            Some(ancestor) => match fs.canonicalize(ancestor).await {
-                Ok(canonical) => {
-                    let mut result = canonical;
-                    for component in suffix_components.into_iter().rev() {
-                        result.push(component);
-                    }
-                    return Some(result);
-                }
-                Err(_) => {
-                    if let Some(file_name) = ancestor.file_name() {
-                        suffix_components.push(file_name.to_os_string());
-                    }
-                    current = ancestor.parent();
-                }
-            },
-            None => return None,
-        }
-    }
-}
-
-/// Returns the canonicalized global agent skills directory
-/// (`~/.agents/skills`).
-///
-/// Recomputed on every call rather than cached: the underlying
-/// `canonicalize_with_ancestors` is a few `stat` syscalls (which the OS
-/// page cache already handles), and a process-wide cache would either go
-/// stale if the user moved `~/.agents/skills`, or pollute across tests
-/// using different `FakeFs` instances.
-async fn canonical_global_skills_dir(fs: &dyn Fs) -> Option<PathBuf> {
-    canonicalize_with_ancestors(&agent_skills::global_skills_dir(), fs).await
-}
-
 fn is_within_any_worktree(canonical_path: &Path, canonical_worktree_roots: &[PathBuf]) -> bool {
     canonical_worktree_roots
         .iter()
         .any(|root| canonical_path.starts_with(root))
 }
 
-/// If `path` is an absolute path under the global skills directory
-/// (`~/.agents/skills`), return the canonicalized absolute path. Returns
-/// `None` for any path that resolves outside the global skills tree, for
-/// relative paths, or if the skills directory itself can't be canonicalized
-/// (fail closed — better to refuse access than to compare against a
-/// non-canonical path).
-///
-/// This is the gate that lets `read_file` / `list_directory` reach into the
-/// global skills directory — which lives outside any worktree — without
-/// also opening up arbitrary external paths.
-pub async fn resolve_global_skill_path(path: &Path, fs: &dyn Fs) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-
-    // Canonicalize both sides so symlinks and `..` segments can't sneak the
-    // path out of the skills tree (and so different but equivalent path
-    // representations match).
-    let canonical_path = fs.canonicalize(path).await.ok()?;
-    let canonical_skills_dir = canonical_global_skills_dir(fs).await?;
-
-    if canonical_path.starts_with(&canonical_skills_dir) {
-        Some(canonical_path)
-    } else {
-        None
-    }
+/// The kind for a path that resolved into the project's global skills. Only
+/// the machine the skills are on can resolve a path into them, so
+/// [`sensitive_settings_kind`], which looks on this machine, can miss a remote
+/// one.
+pub fn global_skill_settings_kind(
+    global_skill_path: Option<&PathBuf>,
+) -> Option<SensitiveSettingsKind> {
+    global_skill_path.map(|_| SensitiveSettingsKind::AgentSkills)
 }
 
 /// Returns the kind of sensitive settings or agent skills location this path targets, if any:
@@ -369,9 +305,11 @@ pub fn authorize_with_sensitive_settings(
         Some(SensitiveSettingsKind::Global) => {
             event_stream.authorize_always_prompt(format!("{title} (settings)"), context, cx)
         }
-        Some(SensitiveSettingsKind::AgentSkills) => {
-            event_stream.authorize_always_prompt(format!("{title} (agent skills)"), context, cx)
-        }
+        Some(SensitiveSettingsKind::AgentSkills) => event_stream.authorize_always_prompt(
+            format!("{title} (agent skills)"),
+            context.for_agent_skills(),
+            cx,
+        ),
         None => event_stream.authorize(title, context, cx),
     }
 }
@@ -410,20 +348,6 @@ pub fn authorize_symlink_escapes(
     );
 
     event_stream.authorize_always_prompt(title, context, cx)
-}
-
-/// Checks whether a path escapes the project via symlink, without creating
-/// an authorization task. Useful for pre-filtering paths before settings checks.
-pub fn path_has_symlink_escape(
-    project: &Project,
-    path: impl AsRef<Path>,
-    canonical_worktree_roots: &[PathBuf],
-    cx: &App,
-) -> bool {
-    matches!(
-        resolve_project_path(project, path, canonical_worktree_roots, cx),
-        Ok(ResolvedProjectPath::SymlinkEscape { .. })
-    )
 }
 
 /// Collects symlink escape info for a path without creating an authorization task.
@@ -482,6 +406,13 @@ pub fn collect_symlink_escapes<'a>(
 /// two sequential prompts for the same operation would degrade UX without
 /// meaningfully improving security, since the user must already approve the
 /// more specific symlink-escape prompt.
+///
+/// # Edits inside the project
+///
+/// A `confirm` default deliberately doesn't prompt for edits inside the
+/// project, because those are reviewed after the fact. An `always_confirm`
+/// pattern is an explicit request to prompt for a path, so it prompts inside
+/// the project too.
 pub fn authorize_file_edit(
     tool_name: &str,
     path: &Path,
@@ -497,6 +428,8 @@ pub fn authorize_file_edit(
     if let ToolPermissionDecision::Deny(reason) = decision {
         return Task::ready(Err(anyhow!("{}", reason)));
     }
+
+    let matches_always_confirm = path_matches_always_confirm(tool_name, &path_str, settings);
 
     let path_owned = path.to_path_buf();
     let title = format!("Edit {}", util::markdown::MarkdownInlineCode(&path_str));
@@ -585,6 +518,15 @@ pub fn authorize_file_edit(
         } else {
             sensitive_settings_kind(&path_owned, &canonical_roots, fs.as_ref()).await
         };
+        let settings_kind = match settings_kind {
+            Some(settings_kind) => Some(settings_kind),
+            None => {
+                let global_skill_files =
+                    cx.update(|cx| GlobalSkillFiles::for_project(&project_entity, cx));
+                let global_skill_path = global_skill_files.resolve_creatable(&path_owned, cx).await;
+                global_skill_settings_kind(global_skill_path.as_ref())
+            }
+        };
 
         let is_sensitive = settings_kind.is_some();
         if explicitly_allowed && !is_sensitive {
@@ -621,7 +563,8 @@ pub fn authorize_file_edit(
                     let context = ToolPermissionContext::new(
                         &tool_name,
                         vec![path_owned.to_string_lossy().to_string()],
-                    );
+                    )
+                    .for_agent_skills();
                     event_stream.authorize_always_prompt(
                         format!("{title} (agent skills)"),
                         context,
@@ -631,6 +574,20 @@ pub fn authorize_file_edit(
                 return authorize.await;
             }
             None => {}
+        }
+
+        // Settings are not consulted again here because they are only
+        // evaluated against the raw path, which can miss a pattern that
+        // matched the normalized one.
+        if matches_always_confirm {
+            let authorize = cx.update(|cx| {
+                let context = ToolPermissionContext::new(
+                    &tool_name,
+                    vec![path_owned.to_string_lossy().to_string()],
+                );
+                event_stream.authorize_always_prompt(&title, context, cx)
+            });
+            return authorize.await;
         }
 
         match resolved {

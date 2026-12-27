@@ -5,7 +5,6 @@ mod extension_tests;
 mod migrations;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::time::Duration;
 
 use collections::HashSet;
@@ -26,7 +25,9 @@ pub struct TestDb {
 
 impl TestDb {
     pub fn sqlite(executor: BackgroundExecutor) -> Self {
-        let url = "sqlite::memory:";
+        let mut rng = StdRng::from_os_rng();
+        let test_id = rng.random::<u128>();
+        let url = format!("sqlite:file:zed-test-{test_id}?mode=memory&cache=shared");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -35,7 +36,7 @@ impl TestDb {
 
         let mut db = runtime.block_on(async {
             let mut options = ConnectOptions::new(url);
-            options.max_connections(5);
+            options.max_connections(5).min_connections(1);
             let mut db = Database::new(options).await.unwrap();
             let sql = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -56,6 +57,8 @@ impl TestDb {
             executor,
             runtime,
             query_failure_probability: parking_lot::Mutex::new(0.0),
+            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
+            before_optional_room_lock: parking_lot::Mutex::new(None),
         });
 
         Self {
@@ -100,6 +103,8 @@ impl TestDb {
             executor,
             runtime,
             query_failure_probability: parking_lot::Mutex::new(0.0),
+            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
+            before_optional_room_lock: parking_lot::Mutex::new(None),
         });
 
         Self {
@@ -205,17 +210,6 @@ fn channel_tree(channels: &[(ChannelId, &[ChannelId], &'static str)]) -> Vec<Cha
     result
 }
 
-static GITHUB_USER_ID: AtomicI32 = AtomicI32::new(5);
-
-async fn new_test_user(db: &Arc<Database>, email: &str) -> UserId {
-    db.create_user(
-        false,
-        NewUserParams {
-            github_login: email[0..email.find('@').unwrap()].to_string(),
-            github_user_id: GITHUB_USER_ID.fetch_add(1, SeqCst),
-        },
-    )
-    .await
-    .unwrap()
-    .user_id
+async fn new_test_user(db: &Arc<Database>) -> UserId {
+    db.create_user(false).await.unwrap().user_id
 }

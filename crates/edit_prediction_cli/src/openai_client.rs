@@ -42,10 +42,12 @@ impl PlainOpenAiClient {
             stream: false,
             stream_options: None,
             max_completion_tokens: Some(max_tokens),
+            max_tokens: None,
             stop: Vec::new(),
             temperature: None,
             tool_choice: None,
             parallel_tool_calls: None,
+            service_tier: None,
             tools: Vec::new(),
             prompt_cache_key: None,
             reasoning_effort: None,
@@ -269,11 +271,7 @@ impl BatchingOpenAiClient {
             let mut error_count = 0;
 
             for result in results {
-                let request_hash = result
-                    .custom_id
-                    .strip_prefix("req_hash_")
-                    .unwrap_or(&result.custom_id)
-                    .to_string();
+                let request_hash = result.custom_id.trim_prefix("req_hash_").to_string();
 
                 if let Some(response_body) = result.response {
                     if response_body.status_code == 200 {
@@ -388,11 +386,7 @@ impl BatchingOpenAiClient {
                 let mut success_count = 0;
 
                 for result in results {
-                    let request_hash = result
-                        .custom_id
-                        .strip_prefix("req_hash_")
-                        .unwrap_or(&result.custom_id)
-                        .to_string();
+                    let request_hash = result.custom_id.trim_prefix("req_hash_").to_string();
 
                     if let Some(response_body) = result.response {
                         if response_body.status_code == 200 {
@@ -486,6 +480,7 @@ impl BatchingOpenAiClient {
                             content: Some(MessageContent::Plain(msg.content)),
                             tool_calls: Vec::new(),
                             reasoning_content: None,
+                            reasoning_details: None,
                         },
                         "system" => RequestMessage::System {
                             content: MessageContent::Plain(msg.content),
@@ -502,10 +497,12 @@ impl BatchingOpenAiClient {
                     stream: false,
                     stream_options: None,
                     max_completion_tokens: Some(serializable_request.max_tokens),
+                    max_tokens: None,
                     stop: Vec::new(),
                     temperature: None,
                     tool_choice: None,
                     parallel_tool_calls: None,
+                    service_tier: None,
                     tools: Vec::new(),
                     prompt_cache_key: None,
                     reasoning_effort: None,

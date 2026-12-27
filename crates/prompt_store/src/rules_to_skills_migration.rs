@@ -24,30 +24,26 @@
 //!   (still using Zed's shipped default content) are skipped so we don't
 //!   pollute AGENTS.md with text the user never wrote.
 //!
-//! Both migrations are gated by:
-//!
-//! * the `skills` feature flag — users without it never have their Rules
-//!   touched in any way;
-//! * a single global "migration already ran" flag persisted in
-//!   [`GlobalKeyValueStore`] — keyed by [`MIGRATION_DONE_KEY`], so a
-//!   shared home directory only gets populated once per machine even
-//!   across release channels.
+//! Both migrations are gated by a single global "migration already ran"
+//! flag persisted in [`GlobalKeyValueStore`] — keyed by
+//! [`MIGRATION_DONE_KEY`], so a shared home directory only gets
+//! populated once per machine even across release channels.
 //!
 //! The migration is intentionally non-destructive: rule rows in the LMDB
-//! database are left in place after the migration. That way users can
-//! still see and edit their Rules via the existing UI, and a user who
-//! downgrades to a Zed build without skills support won't lose anything.
+//! database are left in place so users can rerun the migration or downgrade.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_skills::{SKILL_FILE_NAME, global_skills_dir, slugify_skill_name};
+use agent_skills::{
+    SKILL_FILE_NAME, global_skills_dir, parse_skill_file_content, slugify_skill_name,
+};
 use anyhow::{Context as _, Result};
 use db::kvp::GlobalKeyValueStore;
-use feature_flags::{FeatureFlagAppExt as _, SkillsFeatureFlag};
 use fs::Fs;
-use gpui::{App, AsyncApp, Entity, TaskExt as _};
+use futures::{StreamExt as _, lock::Mutex};
+use gpui::{App, AppContext as _, AsyncApp, Task, TaskExt as _};
 use serde::{Deserialize, Serialize};
 use util::ResultExt as _;
 
@@ -62,15 +58,15 @@ pub const MIGRATION_DONE_KEY: &str = "rules_to_skills_migration_done";
 
 /// Global KVP key for the JSON-serialized [`MigrationResult`] produced by
 /// the most recent migration run — the lists of source-Rule titles that
-/// were migrated to each destination. The title-bar banner and its
-/// explainer modal read this to decide what (if anything) to tell the
-/// user about what changed.
+/// were migrated to each destination. The skills announcement toast
+/// reads this to decide whether to mention the migration in its copy.
 pub const MIGRATION_RESULT_KEY: &str = "rules_to_skills_migration_result";
 
 /// A persistent record of what the rules-to-skills migration actually
 /// migrated. Persisted in [`GlobalKeyValueStore`] under
-/// [`MIGRATION_RESULT_KEY`] and read back by the announcement UI so the
-/// modal can list specific rule names instead of vaguely gesturing.
+/// [`MIGRATION_RESULT_KEY`] and read back by the skills announcement
+/// toast so it can tailor its copy to users who actually had Rules to
+/// migrate.
 ///
 /// All three lists hold the *original* user-facing Rule titles, not the
 /// derived skill slug or any other transformed identifier — those are
@@ -92,10 +88,9 @@ pub struct MigrationResult {
 
 impl MigrationResult {
     /// `true` if the migration didn't actually move any Rule anywhere —
-    /// i.e. the user had no Rules of any kind to migrate. The
-    /// announcement banner/modal uses this to switch between the
-    /// "Introducing: Skills" generic intro and the "Skills have replaced
-    /// Rules" migration summary.
+    /// i.e. the user had no Rules of any kind to migrate. The skills
+    /// announcement toast uses this to omit the migration-flavored
+    /// bullet for users who never had any Rules.
     pub fn is_empty(&self) -> bool {
         self.skill_names.is_empty()
             && self.agents_md_names.is_empty()
@@ -130,102 +125,123 @@ pub fn migration_done() -> bool {
         .is_some()
 }
 
-/// Process-lifetime guard ensuring the migration task is spawned at most
-/// once per process. The KVP-backed [`migration_done`] flag handles the
-/// across-launch idempotency, but it isn't enough on its own: this
-/// function is wired to `cx.on_flags_ready`, which is implemented via
-/// `observe_global::<FeatureFlagStore>` and therefore fires every time
-/// the flag store mutates. At startup that can happen several times in
-/// rapid succession (window construction, settings observers touching
-/// globals, etc.). Without this guard, each of those firings would see
-/// `migration_done() == false` (because the first in-flight spawn hasn't
-/// written the KVP yet), spawn its own task, and the tasks would race —
-/// each one calling `pick_available_skill_dir` and dutifully picking the
-/// next free `-N` suffix because its sibling task already created the
-/// previous one. The visible result is N duplicate `<rule>-2`,
-/// `<rule>-3`, … directories per rule, where N is the number of times
-/// the callback fired before the first spawn finished writing
-/// `MIGRATION_DONE_KEY`.
-static MIGRATION_TASK_SPAWNED: AtomicBool = AtomicBool::new(false);
+// Multiple windows can start migration before the done flag is persisted.
+// A manual rerun must also wait for any active migration to finish writing skills.
+static MIGRATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Migrate non-Default user rules to global Skills, if not already done.
 ///
 /// Safe to call on every startup — short-circuits immediately when the
-/// migration has already run, when another invocation in this process
-/// has already started it, or when the user doesn't have the `skills`
-/// feature flag enabled.
+/// migration has already run or when another invocation in this process
+/// has already started it.
 pub fn migrate_rules_to_skills_if_needed(fs: Arc<dyn Fs>, cx: &mut App) {
-    if !cx.has_flag::<SkillsFeatureFlag>() {
-        return;
-    }
     if migration_done() {
+        log::info!("Rules-to-skills migration already marked done; skipping startup migration");
         return;
     }
-    // Atomically claim the right to spawn the migration task. If another
-    // invocation has already claimed it, we bail without spawning a
-    // second one — see the doc comment on `MIGRATION_TASK_SPAWNED` for
-    // why the KVP-backed check above isn't sufficient on its own.
-    if MIGRATION_TASK_SPAWNED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(guard) = MIGRATION_LOCK.try_lock() else {
         return;
-    }
-
-    let prompt_store = PromptStore::global(cx);
+    };
     cx.spawn(async move |cx| {
-        let prompt_store = prompt_store.await.context("loading prompt store")?;
-
-        // Snapshot the (id, title) pairs for every user rule, split by
-        // whether it's a Default rule or not. BuiltIn prompts (e.g. the
-        // commit-message prompt) are excluded — they're not user-facing
-        // "Rules" in the agent sense.
-        let (default_rules, non_default_rules) = prompt_store.read_with(cx, |store, _| {
-            let mut default = Vec::new();
-            let mut non_default = Vec::new();
-            for metadata in store.all_prompt_metadata() {
-                if metadata.id.as_user().is_none() {
-                    continue;
-                }
-                let Some(title) = metadata.title.as_ref().map(|t| t.to_string()) else {
-                    continue;
-                };
-                if metadata.default {
-                    default.push((metadata.id, title));
-                } else {
-                    non_default.push((metadata.id, title));
-                }
-            }
-            (default, non_default)
-        });
-
-        let mut result = MigrationResult::default();
-
-        result.skill_names =
-            migrate_non_default_rules_to_skills(fs.as_ref(), &prompt_store, cx, non_default_rules)
-                .await;
-
-        let (agents_md_names, customized_builtins) = migrate_default_rules_to_agents_md(
-            fs.as_ref(),
-            paths::agents_file(),
-            &prompt_store,
-            cx,
-            default_rules,
-        )
-        .await;
-        result.agents_md_names = agents_md_names;
-        result.customized_builtins = customized_builtins;
-
-        // Persist the result BEFORE the done flag: if we crash between
-        // these two writes the next launch will see `done == false` and
-        // re-run, picking up the same (deterministic) result — worst
-        // case is the AGENTS.md append happens twice, which is a
-        // pre-existing limitation of the AGENTS.md migration.
-        write_migration_result(&result).await;
-        mark_migration_done().await;
-        anyhow::Ok(())
+        let _guard = guard;
+        migrate_rules_to_skills(fs.as_ref(), cx).await
     })
     .detach_and_log_err(cx);
+}
+
+pub fn rerun_rules_to_skills_migration(
+    fs: Arc<dyn Fs>,
+    cx: &mut App,
+) -> Task<Result<MigrationResult>> {
+    log::info!("Forcing rules-to-skills migration rerun from command");
+    cx.spawn(async move |cx| {
+        let _guard = MIGRATION_LOCK.lock().await;
+        migrate_rules_to_skills(fs.as_ref(), cx).await
+    })
+}
+
+async fn migrate_rules_to_skills(fs: &dyn Fs, cx: &mut AsyncApp) -> Result<MigrationResult> {
+    let store = cx
+        .background_spawn(async {
+            PromptStore::open(&paths::prompts_dir().join("prompts-library-db.0.mdb"))
+        })
+        .await
+        .context("opening legacy Rules Library")?;
+    let result = match store {
+        Some(store) => migrate_stored_rules(fs, &store, cx).await,
+        None => MigrationResult::default(),
+    };
+
+    // Persist the result BEFORE the done flag: if we crash between
+    // these two writes the next launch will see `done == false` and
+    // re-run, picking up the same (deterministic) result. The AGENTS.md
+    // append path is idempotent, so a retry won't duplicate entries that
+    // were already written before the crash.
+    write_migration_result(&result).await;
+    mark_migration_done().await;
+    log::info!(
+        "Finished rules-to-skills migration; skill_names={}, agents_md_names={}, customized_builtins={}",
+        result.skill_names.len(),
+        result.agents_md_names.len(),
+        result.customized_builtins.len()
+    );
+    Ok(result)
+}
+
+async fn migrate_stored_rules(
+    fs: &dyn Fs,
+    prompt_store: &PromptStore,
+    cx: &mut AsyncApp,
+) -> MigrationResult {
+    log::info!(
+        "Starting rules-to-skills migration; skills_dir={}, agents_md={}, prompts_dir={}",
+        global_skills_dir().display(),
+        paths::agents_file().display(),
+        paths::prompts_dir().display()
+    );
+
+    // Snapshot the (id, title) pairs for every user rule, split by
+    // whether it's a Default rule or not. BuiltIn prompts (e.g. the
+    // commit-message prompt) are excluded — they're not user-facing
+    // "Rules" in the agent sense.
+    let mut default_rules = Vec::new();
+    let mut non_default_rules = Vec::new();
+    for metadata in prompt_store.all_prompt_metadata() {
+        if metadata.id.as_user().is_none() {
+            continue;
+        }
+        let Some(title) = metadata.title.as_ref().map(|t| t.to_string()) else {
+            continue;
+        };
+        if metadata.default {
+            default_rules.push((metadata.id, title));
+        } else {
+            non_default_rules.push((metadata.id, title));
+        }
+    }
+    log::info!(
+        "Rules-to-skills migration found {} non-default rules and {} default rules",
+        non_default_rules.len(),
+        default_rules.len()
+    );
+
+    let mut result = MigrationResult::default();
+
+    result.skill_names =
+        migrate_non_default_rules_to_skills(fs, prompt_store, cx, non_default_rules).await;
+
+    let (agents_md_names, customized_builtins) = migrate_default_rules_to_agents_md(
+        fs,
+        paths::agents_file(),
+        prompt_store,
+        cx,
+        default_rules,
+    )
+    .await;
+    result.agents_md_names = agents_md_names;
+    result.customized_builtins = customized_builtins;
+
+    result
 }
 
 /// Returns `true` if `body` (the result of `PromptStore::load` for the
@@ -243,7 +259,7 @@ fn is_customized_builtin_body(builtin: BuiltInPrompt, body: &str) -> bool {
 /// "these Rules have been migrated to Skills").
 async fn migrate_non_default_rules_to_skills(
     fs: &dyn Fs,
-    prompt_store: &Entity<PromptStore>,
+    prompt_store: &PromptStore,
     cx: &mut AsyncApp,
     rules: Vec<(PromptId, String)>,
 ) -> Vec<String> {
@@ -251,6 +267,7 @@ async fn migrate_non_default_rules_to_skills(
         return Vec::new();
     }
     let skills_dir = global_skills_dir();
+    let mut existing_skill_contents = existing_skill_contents(fs, &skills_dir).await;
     let mut migrated = Vec::with_capacity(rules.len());
     for (id, title) in rules {
         let body = match load_rule_body(prompt_store, cx, id, &title).await {
@@ -264,7 +281,9 @@ async fn migrate_non_default_rules_to_skills(
             );
             continue;
         };
-        match write_migrated_skill(fs, &skills_dir, &slug, &body).await {
+        match write_migrated_skill(fs, &skills_dir, &slug, &body, &mut existing_skill_contents)
+            .await
+        {
             Ok(()) => migrated.push(title),
             Err(err) => {
                 log::warn!("Failed to write skill for rule {title:?}: {err:#}");
@@ -272,6 +291,12 @@ async fn migrate_non_default_rules_to_skills(
         }
     }
     migrated
+}
+
+#[derive(Clone, Copy)]
+enum AgentsMdMigrationEntryKind {
+    CustomizedBuiltin,
+    DefaultUserRule,
 }
 
 /// Append all auto-included Rules to the global `AGENTS.md`, creating it
@@ -290,13 +315,11 @@ async fn migrate_non_default_rules_to_skills(
 async fn migrate_default_rules_to_agents_md(
     fs: &dyn Fs,
     agents_md_path: &Path,
-    prompt_store: &Entity<PromptStore>,
+    prompt_store: &PromptStore,
     cx: &mut AsyncApp,
     default_user_rules: Vec<(PromptId, String)>,
 ) -> (Vec<String>, Vec<String>) {
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let mut customized_builtin_titles: Vec<String> = Vec::new();
-    let mut default_user_titles: Vec<String> = Vec::new();
+    let mut entries: Vec<(String, String, AgentsMdMigrationEntryKind)> = Vec::new();
 
     // Customized built-ins come first.
     for builtin in BuiltInPrompt::iter() {
@@ -308,8 +331,7 @@ async fn migrate_default_rules_to_agents_md(
         if !is_customized_builtin_body(builtin, &body) {
             continue;
         }
-        customized_builtin_titles.push(title.clone());
-        entries.push((title, body));
+        entries.push((title, body, AgentsMdMigrationEntryKind::CustomizedBuiltin));
     }
 
     // Then user Default Rules.
@@ -317,30 +339,52 @@ async fn migrate_default_rules_to_agents_md(
         let Some(body) = load_rule_body(prompt_store, cx, id, &title).await else {
             continue;
         };
-        default_user_titles.push(title.clone());
-        entries.push((title, body));
+        entries.push((title, body, AgentsMdMigrationEntryKind::DefaultUserRule));
     }
 
     if entries.is_empty() {
-        return (default_user_titles, customized_builtin_titles);
-    }
-    if let Err(err) = append_default_rules_to_agents_md(fs, agents_md_path, &entries).await {
-        log::warn!("Failed to append default rules to AGENTS.md: {err:#}");
-        // Treat a write failure as "nothing was actually migrated" so the
-        // announcement modal doesn't lie about what's in AGENTS.md.
         return (Vec::new(), Vec::new());
     }
+
+    let entries_for_append = entries
+        .iter()
+        .map(|(title, body, _)| (title.clone(), body.clone()))
+        .collect::<Vec<_>>();
+    let appended_indices =
+        match append_default_rules_to_agents_md(fs, agents_md_path, &entries_for_append).await {
+            Ok(appended_indices) => appended_indices,
+            Err(err) => {
+                log::warn!("Failed to append default rules to AGENTS.md: {err:#}");
+                // Treat a write failure as "nothing was actually migrated" so the
+                // announcement modal doesn't lie about what's in AGENTS.md.
+                return (Vec::new(), Vec::new());
+            }
+        };
+
+    let mut default_user_titles = Vec::new();
+    let mut customized_builtin_titles = Vec::new();
+    for index in appended_indices {
+        let (title, _, kind) = &entries[index];
+        match kind {
+            AgentsMdMigrationEntryKind::CustomizedBuiltin => {
+                customized_builtin_titles.push(title.clone());
+            }
+            AgentsMdMigrationEntryKind::DefaultUserRule => {
+                default_user_titles.push(title.clone());
+            }
+        }
+    }
+
     (default_user_titles, customized_builtin_titles)
 }
 
 async fn load_rule_body(
-    prompt_store: &Entity<PromptStore>,
+    prompt_store: &PromptStore,
     cx: &mut AsyncApp,
     id: PromptId,
     title: &str,
 ) -> Option<String> {
-    let task = prompt_store.update(cx, |store, cx| store.load(id, cx));
-    match task.await {
+    match prompt_store.load(id, cx).await {
         Ok(body) => Some(body),
         Err(err) => {
             log::warn!("Skipping rule {title:?}: failed to load body: {err:#}");
@@ -351,16 +395,16 @@ async fn load_rule_body(
 
 /// Build the markdown text to append for the given (title, body) rules
 /// and write it to `agents_md_path`, preserving any existing AGENTS.md
-/// content above the appended block.
+/// content above the appended block. Returns the indices of rules that
+/// were actually appended; entries already present verbatim are skipped.
 async fn append_default_rules_to_agents_md(
     fs: &dyn Fs,
     agents_md_path: &Path,
     rules: &[(String, String)],
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     if rules.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let appended = format_default_rules_section(rules);
 
     // `fs.load` errors when the file is missing OR unreadable; treat both
     // as "no existing content" so the file gets (re-)created from the
@@ -371,13 +415,38 @@ async fn append_default_rules_to_agents_md(
         .ok()
         .map(|s| s.trim().to_string());
 
+    let mut appended = String::new();
+    let mut appended_indices = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let section = format_default_rules_section(std::slice::from_ref(rule));
+        if existing_trimmed
+            .as_deref()
+            .is_some_and(|existing| existing.contains(section.trim()))
+        {
+            log::info!(
+                "Skipping AGENTS.md migration entry {:?}: matching section already exists",
+                rule.0
+            );
+            continue;
+        }
+        if !appended.is_empty() {
+            appended.push_str("\n\n");
+        }
+        appended.push_str(&section);
+        appended_indices.push(index);
+    }
+
+    if appended_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let final_contents = match existing_trimmed.as_deref() {
         Some(existing) if !existing.is_empty() => format!("{existing}\n\n{appended}\n"),
         _ => format!("{appended}\n"),
     };
 
     fs.write(agents_md_path, final_contents.as_bytes()).await?;
-    Ok(())
+    Ok(appended_indices)
 }
 
 /// Build the markdown text representing the migrated Default Rules block.
@@ -422,11 +491,9 @@ async fn write_migration_result(result: &MigrationResult) {
 ///
 /// Three cases:
 ///
-/// 1. `<skills_dir>/<slug>/SKILL.md` already exists with byte-identical
-///    content to what we'd write — likely because the migration ran
-///    successfully on a previous launch and is now being asked to
-///    re-migrate the same source rule. Skip silently; don't create a
-///    `<slug>-2` duplicate of the same content.
+/// 1. Any existing skill file already matches the content we'd write, or
+///    already has the same instruction body as this rule. Skip silently;
+///    don't create a duplicate skill.
 /// 2. `<skills_dir>/<slug>/` doesn't exist — happy path. Create it and
 ///    write the SKILL.md there.
 /// 3. `<skills_dir>/<slug>/` exists with *different* content (a real
@@ -438,37 +505,57 @@ async fn write_migrated_skill(
     skills_dir: &Path,
     slug: &str,
     body: &str,
+    existing_skill_contents: &mut ExistingSkillContents,
 ) -> Result<()> {
-    let primary_dir = skills_dir.join(slug);
-    let primary_file = primary_dir.join(SKILL_FILE_NAME);
-    let primary_content = format_skill_file(slug, body);
-
-    // Case 1: primary exists with identical content — nothing to do.
-    // Compare trimmed so a stray leading/trailing newline difference
-    // (which is meaningless inside a SKILL.md) doesn't trick us into
-    // generating a `<slug>-N` duplicate.
-    if fs.is_file(&primary_file).await
-        && fs
-            .load(&primary_file)
-            .await
-            .ok()
-            .is_some_and(|existing| existing.trim() == primary_content.trim())
-    {
+    let trimmed_body = body.trim();
+    if existing_skill_contents.bodies.contains(trimmed_body) {
         return Ok(());
     }
 
     // Cases 2 and 3: find a free directory (the primary if free,
     // otherwise a `-N` suffix) and write the SKILL.md there.
     let (name, dir) = pick_available_skill_dir(fs, skills_dir, slug).await?;
+    let content = format_skill_file(&name, body);
+    let trimmed_content = content.trim();
+    if existing_skill_contents.files.contains(trimmed_content) {
+        return Ok(());
+    }
+
     fs.create_dir(&dir).await?;
-    let content = if name == slug {
-        primary_content
-    } else {
-        format_skill_file(&name, body)
-    };
     let skill_file_path = dir.join(SKILL_FILE_NAME);
     fs.write(&skill_file_path, content.as_bytes()).await?;
+    existing_skill_contents
+        .files
+        .insert(trimmed_content.to_string());
+    existing_skill_contents
+        .bodies
+        .insert(trimmed_body.to_string());
     Ok(())
+}
+
+#[derive(Default)]
+struct ExistingSkillContents {
+    files: HashSet<String>,
+    bodies: HashSet<String>,
+}
+
+async fn existing_skill_contents(fs: &dyn Fs, skills_dir: &Path) -> ExistingSkillContents {
+    let mut contents = ExistingSkillContents::default();
+    let Ok(mut entries) = fs.read_dir(skills_dir).await else {
+        return contents;
+    };
+    while let Some(entry) = entries.next().await {
+        let Ok(skill_dir) = entry else { continue };
+        let Ok(file_content) = fs.load(&skill_dir.join(SKILL_FILE_NAME)).await else {
+            continue;
+        };
+        contents.files.insert(file_content.trim().to_string());
+        let Ok((_metadata, body)) = parse_skill_file_content(&file_content) else {
+            continue;
+        };
+        contents.bodies.insert(body.trim().to_string());
+    }
+    contents
 }
 
 /// Build the SKILL.md file contents for a migrated rule.
@@ -521,6 +608,70 @@ mod tests {
     use agent_skills::{SkillSource, parse_skill_frontmatter};
     use fs::FakeFs;
     use gpui::TestAppContext;
+
+    async fn write_migrated_skill_for_test(
+        fs: &dyn Fs,
+        skills_dir: &Path,
+        slug: &str,
+        body: &str,
+    ) -> Result<()> {
+        let mut existing_skill_contents = existing_skill_contents(fs, skills_dir).await;
+        write_migrated_skill(fs, skills_dir, slug, body, &mut existing_skill_contents).await
+    }
+
+    #[gpui::test]
+    async fn migrates_a_saved_v1_rule_from_an_existing_library(cx: &mut TestAppContext) {
+        use crate::{PromptIdV1, PromptMetadataV1};
+        use heed::types::SerdeBincode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .max_dbs(4)
+                .open(directory.path())
+        }
+        .unwrap();
+        let mut txn = env.write_txn().unwrap();
+        let metadata = env
+            .create_database::<SerdeBincode<PromptIdV1>, SerdeBincode<PromptMetadataV1>>(
+                &mut txn,
+                Some("metadata"),
+            )
+            .unwrap();
+        let bodies = env
+            .create_database::<SerdeBincode<PromptIdV1>, SerdeBincode<String>>(
+                &mut txn,
+                Some("bodies"),
+            )
+            .unwrap();
+        let id = PromptIdV1(uuid::Uuid::new_v4());
+        metadata
+            .put(
+                &mut txn,
+                &id,
+                &PromptMetadataV1 {
+                    id: id.clone(),
+                    title: Some("Review patches".into()),
+                    default: false,
+                    saved_at: chrono::DateTime::UNIX_EPOCH,
+                },
+            )
+            .unwrap();
+        bodies
+            .put(&mut txn, &id, &"Check the diff.".into())
+            .unwrap();
+        txn.commit().unwrap();
+        env.prepare_for_closing().wait();
+
+        let fs = FakeFs::new(cx.executor());
+        let store = PromptStore::open(directory.path()).unwrap().unwrap();
+        let result = migrate_stored_rules(fs.as_ref(), &store, &mut cx.to_async()).await;
+        assert_eq!(result.skill_names, ["Review patches"]);
+        let skill = global_skills_dir()
+            .join("review-patches")
+            .join(SKILL_FILE_NAME);
+        assert!(fs.load(&skill).await.unwrap().contains("Check the diff."));
+    }
 
     #[test]
     fn format_skill_file_includes_disable_model_invocation() {
@@ -586,7 +737,7 @@ mod tests {
         let skills_dir = PathBuf::from("/skills");
         fs.create_dir(&skills_dir).await.unwrap();
 
-        write_migrated_skill(fs.as_ref(), &skills_dir, "my-rule", "Body.")
+        write_migrated_skill_for_test(fs.as_ref(), &skills_dir, "my-rule", "Body.")
             .await
             .unwrap();
 
@@ -618,7 +769,7 @@ mod tests {
         )
         .await;
 
-        write_migrated_skill(fs.as_ref(), &skills_dir, "my-rule", "Body.")
+        write_migrated_skill_for_test(fs.as_ref(), &skills_dir, "my-rule", "Body.")
             .await
             .unwrap();
 
@@ -650,7 +801,7 @@ mod tests {
         )
         .await;
 
-        write_migrated_skill(fs.as_ref(), &skills_dir, "my-rule", "Body.")
+        write_migrated_skill_for_test(fs.as_ref(), &skills_dir, "my-rule", "Body.")
             .await
             .unwrap();
 
@@ -676,7 +827,7 @@ mod tests {
         )
         .await;
 
-        write_migrated_skill(fs.as_ref(), &skills_dir, "my-rule", "Migrated body.")
+        write_migrated_skill_for_test(fs.as_ref(), &skills_dir, "my-rule", "Migrated body.")
             .await
             .unwrap();
 
@@ -692,6 +843,34 @@ mod tests {
             .expect("migrated SKILL.md should have landed at the suffixed path");
         assert!(migrated.contains("Migrated body."));
         assert!(migrated.contains("disable-model-invocation: true"));
+    }
+
+    #[gpui::test]
+    async fn write_migrated_skill_skips_when_any_existing_skill_has_same_body(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        let skills_dir = PathBuf::from("/skills");
+        fs.create_dir(&skills_dir.join("unrelated-skill"))
+            .await
+            .unwrap();
+        let existing = format_skill_file("unrelated-skill", "Migrated body.");
+        fs.insert_file(
+            &skills_dir.join("unrelated-skill").join(SKILL_FILE_NAME),
+            existing.as_bytes().to_vec(),
+        )
+        .await;
+
+        write_migrated_skill_for_test(fs.as_ref(), &skills_dir, "my-rule", "Migrated body.")
+            .await
+            .unwrap();
+
+        assert!(!fs.is_dir(&skills_dir.join("my-rule")).await);
+        let unrelated = fs
+            .load(&skills_dir.join("unrelated-skill").join(SKILL_FILE_NAME))
+            .await
+            .unwrap();
+        assert_eq!(unrelated, existing);
     }
 
     #[test]
@@ -812,6 +991,55 @@ mod tests {
         assert!(contents.starts_with("# Top-level Agents Doc\n\nPre-existing user content."));
         assert!(contents.contains("\n\n## Rule One\n\nBody one."));
         assert!(contents.contains("\n\n## Rule Two\n\nBody two.\n"));
+    }
+
+    #[gpui::test]
+    async fn append_default_rules_skips_sections_already_in_agents_md(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let agents_md = PathBuf::from("/config/AGENTS.md");
+        fs.create_dir(agents_md.parent().unwrap()).await.unwrap();
+        fs.insert_file(
+            &agents_md,
+            b"## Rule One\n\nBody one.\n\nPre-existing footer.\n".to_vec(),
+        )
+        .await;
+
+        let rules = vec![
+            ("Rule One".to_string(), "Body one.".to_string()),
+            ("Rule Two".to_string(), "Body two.".to_string()),
+        ];
+        let appended_indices = append_default_rules_to_agents_md(fs.as_ref(), &agents_md, &rules)
+            .await
+            .unwrap();
+        assert_eq!(appended_indices, vec![1]);
+
+        let contents = fs.load(&agents_md).await.unwrap();
+        assert_eq!(contents.matches("## Rule One").count(), 1);
+        assert_eq!(contents.matches("## Rule Two").count(), 1);
+    }
+
+    #[gpui::test]
+    async fn append_default_rules_is_idempotent(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let agents_md = PathBuf::from("/config/AGENTS.md");
+        let rules = vec![
+            ("Rule One".to_string(), "Body one.".to_string()),
+            ("Rule Two".to_string(), "Body two.".to_string()),
+        ];
+
+        let first_append = append_default_rules_to_agents_md(fs.as_ref(), &agents_md, &rules)
+            .await
+            .unwrap();
+        let second_append = append_default_rules_to_agents_md(fs.as_ref(), &agents_md, &rules)
+            .await
+            .unwrap();
+
+        assert_eq!(first_append, vec![0, 1]);
+        assert!(second_append.is_empty());
+
+        let contents = fs.load(&agents_md).await.unwrap();
+        assert_eq!(contents.matches("## Rule One").count(), 1);
+        assert_eq!(contents.matches("## Rule Two").count(), 1);
     }
 
     #[gpui::test]

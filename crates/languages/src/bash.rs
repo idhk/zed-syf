@@ -1,11 +1,14 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use collections::HashMap;
+use gpui::AsyncApp;
 use language::{LanguageServerName, LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
-use lsp::LanguageServerBinary;
-use node_runtime::{NodeRuntime, VersionStrategy};
-use project::ContextProviderWithTasks;
+use lsp::{LanguageServerBinary, Uri};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
+use project::{ContextProviderWithTasks, lsp_store::language_server_settings};
 use semver::Version;
+use serde_json::Value;
 use std::{future::Future, path::PathBuf, sync::Arc, vec};
 use task::{TaskTemplate, TaskTemplates, VariableName};
 use util::{ResultExt, maybe};
@@ -27,21 +30,21 @@ pub(super) fn bash_task_context() -> ContextProviderWithTasks {
 }
 
 pub struct BashLspAdapter {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
 }
 
 impl BashLspAdapter {
     const PACKAGE_NAME: &str = "bash-language-server";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "bash-language-server/out/cli.js";
 
-    pub fn new(node: NodeRuntime) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>) -> Self {
         Self { node }
     }
 
     async fn get_cached_server_binary(
         container_dir: PathBuf,
         env: HashMap<String, String>,
-        node: &NodeRuntime,
+        node: &crate::npm::NpmInstaller,
     ) -> Option<lsp::LanguageServerBinary> {
         maybe!(async {
             let server_path = container_dir
@@ -69,14 +72,20 @@ impl LspInstaller for BashLspAdapter {
         &self,
         container_dir: std::path::PathBuf,
         delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<lsp::LanguageServerBinary> {
         let env = delegate.shell_env().await;
-        Self::get_cached_server_binary(container_dir, env, &self.node).await
+        Self::get_cached_server_binary(
+            container_dir,
+            env,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 
     async fn check_if_user_installed(
         &self,
-        delegate: &dyn LspAdapterDelegate,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: Option<Toolchain>,
         _: &gpui::AsyncApp,
     ) -> Option<lsp::LanguageServerBinary> {
@@ -95,8 +104,9 @@ impl LspInstaller for BashLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<lsp::LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<lsp::LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
         let delegate = delegate.clone();
@@ -113,52 +123,49 @@ impl LspInstaller for BashLspAdapter {
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
                 let env = delegate.shell_env().await;
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: Some(env),
                     arguments: vec![server_path.into(), "start".into()],
-                })
+                }))
             }
         }
     }
 
     async fn fetch_latest_server_version(
         &self,
-        _: &dyn LspAdapterDelegate,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut gpui::AsyncApp,
+        cx: &mut gpui::AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
             .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
 
     fn fetch_server_binary(
         &self,
-        latest_version: Self::BinaryVersion,
+        _latest_version: Self::BinaryVersion,
         container_dir: std::path::PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<lsp::LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<lsp::LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
 
         async move {
             let server_path = container_dir
                 .join("node_modules")
                 .join(Self::NODE_MODULE_RELATIVE_SERVER_PATH);
-            let latest_version = latest_version.to_string();
 
-            node.npm_install_packages(
-                &container_dir,
-                &[(Self::PACKAGE_NAME, latest_version.as_str())],
-            )
-            .await?;
+            node.npm_install_latest_packages(&container_dir, &[Self::PACKAGE_NAME])
+                .await?;
 
             let env = delegate.shell_env().await;
             Ok(LanguageServerBinary {
@@ -174,6 +181,21 @@ impl LspInstaller for BashLspAdapter {
 impl LspAdapter for BashLspAdapter {
     fn name(&self) -> LanguageServerName {
         LanguageServerName::new_static(Self::PACKAGE_NAME)
+    }
+
+    async fn workspace_configuration(
+        self: Arc<Self>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        _: Option<Toolchain>,
+        _: Option<Uri>,
+        cx: &mut AsyncApp,
+    ) -> Result<Value> {
+        let settings = cx.update(|cx| {
+            language_server_settings(delegate.as_ref(), &self.name(), cx)
+                .and_then(|s| s.settings.clone())
+        });
+
+        Ok(settings.unwrap_or_default())
     }
 }
 

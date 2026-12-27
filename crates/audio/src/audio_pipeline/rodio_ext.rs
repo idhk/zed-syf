@@ -7,8 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crossbeam::queue::ArrayQueue;
-use denoise::{Denoiser, DenoiserError};
+use crossbeam_queue::ArrayQueue;
 use log::warn;
 use rodio::{
     ChannelCount, Sample, SampleRate, Source, conversions::SampleRateConverter, nz,
@@ -36,7 +35,6 @@ pub trait RodioExt: Source + Sized {
         duration: Duration,
     ) -> Result<(Replay, Replayable<Self>), ReplayDurationTooShort>;
     fn take_samples(self, n: usize) -> TakeSamples<Self>;
-    fn denoise(self) -> Result<Denoiser<Self>, DenoiserError>;
     fn constant_params(
         self,
         channel_count: ChannelCount,
@@ -119,10 +117,6 @@ impl<S: Source> RodioExt for S {
             inner: self,
             left_to_take: n,
         }
-    }
-    fn denoise(self) -> Result<Denoiser<Self>, DenoiserError> {
-        let res = Denoiser::try_new(self);
-        res
     }
     fn constant_params(
         self,
@@ -555,14 +549,6 @@ impl Replay {
         // - source could return None and not drop
         // - source could be dropped before returning None
         self.source_is_active.load(Ordering::Relaxed) && Arc::strong_count(&self.rx) < 2
-    }
-
-    /// Duration of what is in the buffer and can be returned without blocking.
-    pub fn duration_ready(&self) -> Duration {
-        let samples_per_second = self.channels().get() as u32 * self.sample_rate().get();
-
-        let seconds_queued = self.samples_ready() as f64 / samples_per_second as f64;
-        Duration::from_secs_f64(seconds_queued)
     }
 
     /// Number of samples in the buffer and can be returned without blocking.
