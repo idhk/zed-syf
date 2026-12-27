@@ -1,0 +1,16 @@
+diff --git a/.zed/tasks.json b/.zed/tasks.json
+index be2ccefe..194352cd 100644
+--- a/.zed/tasks.json
++++ b/.zed/tasks.json
+@@ -13,4 +13,11 @@
+     "allow_concurrent_runs": true,
+     "use_new_terminal": false,
+   },
++  {
++    "label": "cargo watch --profile release-fast",
++    "command": "zsh",
++    "args": ["-ic", "cargo watch -x \"run --profile release-fast\""],
++    "allow_concurrent_runs": false,
++    "use_new_terminal": true,
++  },
+ ]

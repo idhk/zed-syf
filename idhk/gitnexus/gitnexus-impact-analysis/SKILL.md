@@ -23,7 +23,7 @@ description: "Use when the user wants to know what will break if they change som
 4. Assess risk and report to user
 ```
 
-> If "Index is stale" → run `npx gitnexus analyze` in terminal.
+> If the index is stale, follow the refresh instructions in `gitnexus-cli` before relying on results.
 
 ## Checklist
 

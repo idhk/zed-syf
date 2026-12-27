@@ -13,11 +13,4 @@
     "allow_concurrent_runs": true,
     "use_new_terminal": false,
   },
-  {
-    "label": "cargo watch --profile release-fast",
-    "command": "zsh",
-    "args": ["-ic", "cargo watch -x \"run --profile release-fast\""],
-    "allow_concurrent_runs": false,
-    "use_new_terminal": true,
-  },
 ]
