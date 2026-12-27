@@ -1,12 +1,18 @@
 use action_log::DiffStats;
-use agent_ui::{TerminalId, thread_metadata_store::ThreadMetadata};
+#[cfg(test)]
+use agent_ui::TerminalId;
+use agent_ui::{
+    terminal_thread_metadata_store::TerminalThreadMetadata, thread_metadata_store::ThreadMetadata,
+};
 use gpui::{
-    Action as _, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Modifiers,
+    Action as _, DismissEvent, EventEmitter, FocusHandle, Focusable, Modifiers,
     ModifiersChangedEvent, Render, ScrollHandle, SharedString, prelude::*,
 };
 use ui::{AgentThreadStatus, ThreadItem, ThreadItemWorktreeInfo, WithScrollbar, prelude::*};
-use workspace::{ModalView, Workspace};
+use workspace::ModalView;
 use zed_actions::agents_sidebar::ToggleThreadSwitcher;
+
+use super::ThreadEntryWorkspace;
 
 #[derive(Clone)]
 pub(crate) struct ThreadSwitcherThreadEntry {
@@ -15,7 +21,7 @@ pub(crate) struct ThreadSwitcherThreadEntry {
     pub icon_from_external_svg: Option<SharedString>,
     pub status: AgentThreadStatus,
     pub metadata: ThreadMetadata,
-    pub workspace: Entity<Workspace>,
+    pub workspace: ThreadEntryWorkspace,
     pub project_name: Option<SharedString>,
     pub worktrees: Vec<ThreadItemWorktreeInfo>,
     pub diff_stats: DiffStats,
@@ -27,12 +33,10 @@ pub(crate) struct ThreadSwitcherThreadEntry {
 
 #[derive(Clone)]
 pub(crate) struct ThreadSwitcherTerminalEntry {
-    pub terminal_id: TerminalId,
-    pub title: SharedString,
-    pub workspace: Entity<Workspace>,
+    pub metadata: TerminalThreadMetadata,
+    pub(super) workspace: ThreadEntryWorkspace,
     pub project_name: Option<SharedString>,
     pub worktrees: Vec<ThreadItemWorktreeInfo>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
     pub notified: bool,
     pub timestamp: SharedString,
 }
@@ -44,26 +48,26 @@ pub(crate) enum ThreadSwitcherEntry {
 }
 
 #[derive(Clone)]
-pub(crate) enum ThreadSwitcherSelection {
+pub(super) enum ThreadSwitcherSelection {
     Thread {
         metadata: ThreadMetadata,
-        workspace: Entity<Workspace>,
+        workspace: ThreadEntryWorkspace,
     },
     Terminal {
-        terminal_id: TerminalId,
-        workspace: Entity<Workspace>,
+        metadata: TerminalThreadMetadata,
+        workspace: ThreadEntryWorkspace,
     },
 }
 
 impl ThreadSwitcherEntry {
-    pub(crate) fn selection(&self) -> ThreadSwitcherSelection {
+    pub(super) fn selection(&self) -> ThreadSwitcherSelection {
         match self {
             Self::Thread(entry) => ThreadSwitcherSelection::Thread {
                 metadata: entry.metadata.clone(),
                 workspace: entry.workspace.clone(),
             },
             Self::Terminal(entry) => ThreadSwitcherSelection::Terminal {
-                terminal_id: entry.terminal_id,
+                metadata: entry.metadata.clone(),
                 workspace: entry.workspace.clone(),
             },
         }
@@ -75,16 +79,17 @@ impl ThreadSwitcherEntry {
                 "thread-switcher-thread-{:?}",
                 entry.metadata.thread_id
             )),
-            Self::Terminal(entry) => {
-                SharedString::from(format!("thread-switcher-terminal-{}", entry.terminal_id))
-            }
+            Self::Terminal(entry) => SharedString::from(format!(
+                "thread-switcher-terminal-{}",
+                entry.metadata.terminal_id
+            )),
         }
     }
 
     fn title(&self) -> SharedString {
         match self {
             Self::Thread(entry) => entry.title.clone(),
-            Self::Terminal(entry) => entry.title.clone(),
+            Self::Terminal(entry) => entry.metadata.display_title(),
         }
     }
 
@@ -172,12 +177,12 @@ impl ThreadSwitcherEntry {
     pub fn terminal_id(&self) -> Option<TerminalId> {
         match self {
             Self::Thread(_) => None,
-            Self::Terminal(entry) => Some(entry.terminal_id),
+            Self::Terminal(entry) => Some(entry.metadata.terminal_id),
         }
     }
 }
 
-pub(crate) enum ThreadSwitcherEvent {
+pub(super) enum ThreadSwitcherEvent {
     Preview(ThreadSwitcherSelection),
     Confirmed(ThreadSwitcherSelection),
     Dismissed,
@@ -244,15 +249,26 @@ impl ThreadSwitcher {
         self.selected_index
     }
 
-    pub fn cycle_selection(&mut self, cx: &mut Context<Self>) {
+    pub fn select_next(
+        &mut self,
+        _: &menu::SelectNext,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.entries.is_empty() {
             return;
         }
         self.selected_index = (self.selected_index + 1) % self.entries.len();
         self.emit_preview(cx);
+        cx.notify();
     }
 
-    pub fn select_last(&mut self, cx: &mut Context<Self>) {
+    pub fn select_previous(
+        &mut self,
+        _: &menu::SelectPrevious,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.entries.is_empty() {
             return;
         }
@@ -262,6 +278,25 @@ impl ThreadSwitcher {
             self.selected_index -= 1;
         }
         self.emit_preview(cx);
+        cx.notify();
+    }
+
+    fn select_first(
+        &mut self,
+        _: &menu::SelectFirst,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_index(0, cx);
+    }
+
+    fn select_last(
+        &mut self,
+        _: &menu::SelectLast,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_index(self.entries.len().saturating_sub(1), cx);
     }
 
     fn emit_preview(&mut self, cx: &mut Context<Self>) {
@@ -300,6 +335,10 @@ impl ThreadSwitcher {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.dismiss(cx);
+    }
+
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         cx.emit(ThreadSwitcherEvent::Dismissed);
         cx.emit(DismissEvent);
     }
@@ -307,13 +346,13 @@ impl ThreadSwitcher {
     fn toggle(
         &mut self,
         action: &ToggleThreadSwitcher,
-        _window: &mut gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         if action.select_last {
-            self.select_last(cx);
+            self.select_previous(&menu::SelectPrevious, window, cx);
         } else {
-            self.cycle_selection(cx);
+            self.select_next(&menu::SelectNext, window, cx);
         }
     }
 
@@ -356,12 +395,16 @@ impl Render for ThreadSwitcher {
             .key_context("ThreadSwitcher")
             .track_focus(&self.focus_handle)
             .p_1p5()
-            .w(rems_from_px(440.))
+            .w(rems_from_px(440_f32))
             .elevation_3(cx)
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::toggle))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_first))
+            .on_action(cx.listener(Self::select_last))
             .child(
                 v_flex()
                     .id("thread-switcher-list")

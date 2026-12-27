@@ -3,7 +3,6 @@
 mod adapter_schema;
 mod debug_format;
 mod serde_helpers;
-pub mod static_source;
 mod task_template;
 mod vscode_debug_format;
 mod vscode_format;
@@ -69,7 +68,7 @@ pub struct SpawnInTerminal {
     pub hide: HideStrategy,
     /// Which shell to use when spawning the task.
     pub shell: Shell,
-    /// Whether to show the task summary line in the task output (sucess/failure).
+    /// Whether to show the task summary line in the task output (success/failure).
     pub show_summary: bool,
     /// Whether to show the command line in the task output.
     pub show_command: bool,
@@ -193,6 +192,8 @@ pub enum VariableName {
     GitRepositoryName,
     /// Absolute path of the Git repository associated with the task context.
     GitRepositoryPath,
+    /// Name of the Git ref (branch, remote ref, or tag) associated with the task context.
+    GitRef,
     /// Custom variable, provided by the plugin or other external source.
     /// Will be printed with `CUSTOM_` prefix to avoid potential conflicts with other variables.
     Custom(Cow<'static, str>),
@@ -233,6 +234,7 @@ impl FromStr for VariableName {
             "GIT_SHA_SHORT" => Self::GitShaShort,
             "GIT_REPOSITORY_NAME" => Self::GitRepositoryName,
             "GIT_REPOSITORY_PATH" => Self::GitRepositoryPath,
+            "GIT_REF" => Self::GitRef,
             _ => {
                 if let Some(custom_name) =
                     without_prefix.strip_prefix(ZED_CUSTOM_VARIABLE_NAME_PREFIX)
@@ -273,6 +275,7 @@ impl std::fmt::Display for VariableName {
             Self::GitShaShort => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_SHA_SHORT"),
             Self::GitRepositoryName => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REPOSITORY_NAME"),
             Self::GitRepositoryPath => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REPOSITORY_PATH"),
+            Self::GitRef => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REF"),
             Self::Custom(s) => write!(
                 f,
                 "{ZED_VARIABLE_NAME_PREFIX}{ZED_CUSTOM_VARIABLE_NAME_PREFIX}{s}"
@@ -298,6 +301,10 @@ impl TaskVariables {
     /// Get the value associated with given variable name, if there is one.
     pub fn get(&self, key: &VariableName) -> Option<&str> {
         self.0.get(key).map(|s| s.as_str())
+    }
+    /// Removes the variable from the container, returning its value if it was present.
+    pub fn remove(&mut self, key: &VariableName) -> Option<String> {
+        self.0.remove(key)
     }
     /// Clear out variables obtained from tree-sitter queries, which are prefixed with '_' character
     pub fn sweep(&mut self) {
@@ -452,11 +459,7 @@ impl EnvVariableReplacer {
             }
 
             let (variable_name, default) = (left, right);
-            let append_previous_default = |ret: &mut String| {
-                if !default.is_empty() {
-                    ret.push_str(default);
-                }
-            };
+            let append_previous_default = |ret: &mut String| ret.push_str(default);
             if let Some(substitution) = self.variables.get(variable_name) {
                 // Got a VSCode->Zed hit, perform a substitution
                 let mut name = format!("${{{substitution}");

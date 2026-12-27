@@ -1,10 +1,12 @@
 use super::{Client, UserStore};
+use anyhow::anyhow;
 use cloud_api_client::LlmApiToken;
 use cloud_api_types::websocket_protocol::MessageToClient;
 use cloud_llm_client::{EXPIRED_LLM_TOKEN_HEADER_NAME, OUTDATED_LLM_TOKEN_HEADER_NAME};
+use futures::StreamExt;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Global, ReadGlobal as _, Subscription,
-    TaskExt,
+    Task, TaskExt,
 };
 use std::sync::Arc;
 
@@ -42,6 +44,7 @@ pub struct RefreshLlmTokenListener {
     client: Arc<Client>,
     user_store: Entity<UserStore>,
     llm_api_token: LlmApiToken,
+    _clear_llm_token_on_sign_out: Task<()>,
     _subscription: Subscription,
 }
 
@@ -73,10 +76,24 @@ impl RefreshLlmTokenListener {
             }
         });
 
+        let llm_api_token = LlmApiToken::default();
+        let mut status = client.status();
+        let clear_llm_token_on_sign_out = cx.spawn({
+            let llm_api_token = llm_api_token.clone();
+            async move |_this, _cx| {
+                while let Some(status) = status.next().await {
+                    if status.is_signed_out() {
+                        llm_api_token.clear().await;
+                    }
+                }
+            }
+        });
+
         Self {
             client,
             user_store,
-            llm_api_token: LlmApiToken::default(),
+            llm_api_token,
+            _clear_llm_token_on_sign_out: clear_llm_token_on_sign_out,
             _subscription: subscription,
         }
     }
@@ -84,12 +101,25 @@ impl RefreshLlmTokenListener {
     fn refresh(&self, mode: TokenRefreshMode, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let llm_api_token = self.llm_api_token.clone();
-        let organization_id = self
-            .user_store
-            .read(cx)
+        let user_store = self.user_store.read(cx);
+        let organization_id = user_store
             .current_organization()
             .map(|organization| organization.id.clone());
+
+        // The Free plan doesn't include access to the LLM service, so there is no token to obtain.
+        // A token cached for a previous organization must still be discarded.
+        if user_store.is_on_free_plan() {
+            if matches!(mode, TokenRefreshMode::ClearAndRefresh) {
+                cx.background_spawn(async move { llm_api_token.clear().await })
+                    .detach();
+            }
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
+            let organization_id =
+                organization_id.ok_or_else(|| anyhow!("No organization selected."))?;
+
             match mode {
                 TokenRefreshMode::Refresh => {
                     client
@@ -112,6 +142,7 @@ impl RefreshLlmTokenListener {
             MessageToClient::UserUpdated => {
                 this.update(cx, |this, cx| this.refresh(TokenRefreshMode::Refresh, cx));
             }
+            MessageToClient::NotificationsUpdated | MessageToClient::SettingsUpdated => {}
         }
     }
 }

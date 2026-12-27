@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement};
+use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, WeakEntity};
 use ui::{Tooltip, prelude::*};
 use workspace::{ToastAction, ToastView};
 use zed_actions::toast;
@@ -12,7 +12,7 @@ pub struct StatusToast {
     action: Option<ToastAction>,
     show_dismiss: bool,
     auto_dismiss: bool,
-    this_handle: Entity<Self>,
+    this_handle: WeakEntity<Self>,
     focus_handle: FocusHandle,
 }
 
@@ -32,7 +32,7 @@ impl StatusToast {
                     action: None,
                     show_dismiss: false,
                     auto_dismiss: true,
-                    this_handle: cx.entity(),
+                    this_handle: cx.weak_entity(),
                     focus_handle,
                 },
                 cx,
@@ -59,9 +59,7 @@ impl StatusToast {
         self.action = Some(ToastAction::new(
             label.into(),
             Some(Rc::new(move |window, cx| {
-                this_handle.update(cx, |_, cx| {
-                    cx.emit(DismissEvent);
-                });
+                this_handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                 f(window, cx);
             })),
         ));
@@ -118,9 +116,7 @@ impl Render for StatusToast {
                         .icon_color(Color::Muted)
                         .tooltip(Tooltip::text("Dismiss"))
                         .on_click(move |_click_event, _window, cx| {
-                            handle.update(cx, |_, cx| {
-                                cx.emit(DismissEvent);
-                            });
+                            handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                         }),
                 )
             })
@@ -150,7 +146,13 @@ impl Component for StatusToast {
         ComponentScope::Notification
     }
 
-    fn preview(_window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    fn description() -> &'static str {
+        "A compact, transient toast used to surface status updates \
+        such as completed operations or pending updates, with optional icon, \
+        action, and dismiss affordances."
+    }
+
+    fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
         let text_example = StatusToast::new("Operation completed", cx, |this, _| this);
 
         let action_example = StatusToast::new("Update ready to install", cx, |this, _cx| {
@@ -214,44 +216,47 @@ impl Component for StatusToast {
                 })
             });
 
-        Some(
-            v_flex()
-                .gap_6()
-                .p_4()
-                .children(vec![
-                    example_group_with_title(
-                        "Basic Toast",
-                        vec![
-                            single_example("Text", div().child(text_example).into_any_element()),
-                            single_example(
-                                "Action",
-                                div().child(action_example).into_any_element(),
-                            ),
-                            single_example("Icon", div().child(icon_example).into_any_element()),
-                            single_example(
-                                "Dismiss Button",
-                                div().child(dismiss_button_example).into_any_element(),
-                            ),
-                        ],
-                    ),
-                    example_group_with_title(
-                        "Examples",
-                        vec![
-                            single_example(
-                                "Success",
-                                div().child(success_example).into_any_element(),
-                            ),
-                            single_example("Error", div().child(error_example).into_any_element()),
-                            single_example(
-                                "Warning",
-                                div().child(warning_example).into_any_element(),
-                            ),
-                            single_example("Create PR", div().child(pr_example).into_any_element()),
-                        ],
-                    )
-                    .vertical(),
-                ])
-                .into_any_element(),
-        )
+        v_flex()
+            .gap_6()
+            .p_4()
+            .children(vec![
+                example_group_with_title(
+                    "Basic Toast",
+                    vec![
+                        single_example("Text", div().child(text_example).into_any_element()),
+                        single_example("Action", div().child(action_example).into_any_element()),
+                        single_example("Icon", div().child(icon_example).into_any_element()),
+                        single_example(
+                            "Dismiss Button",
+                            div().child(dismiss_button_example).into_any_element(),
+                        ),
+                    ],
+                ),
+                example_group_with_title(
+                    "Examples",
+                    vec![
+                        single_example("Success", div().child(success_example).into_any_element()),
+                        single_example("Error", div().child(error_example).into_any_element()),
+                        single_example("Warning", div().child(warning_example).into_any_element()),
+                        single_example("Create PR", div().child(pr_example).into_any_element()),
+                    ],
+                ),
+            ])
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_status_toast_is_released(cx: &mut TestAppContext) {
+        let toast = cx.update(|cx| StatusToast::new("Toast", cx, |this, _| this));
+        let weak_toast = toast.downgrade();
+        drop(toast);
+        cx.run_until_parked();
+        assert!(weak_toast.upgrade().is_none());
     }
 }

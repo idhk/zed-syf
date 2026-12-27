@@ -332,6 +332,7 @@ pub async fn run_repair(
                 // Turn 1: Original teacher prompt
                 anthropic::Message {
                     role: anthropic::Role::User,
+                    output_config: None,
                     content: vec![anthropic::RequestContent::Text {
                         text: teacher_prompt.input.clone(),
                         cache_control: None,
@@ -340,6 +341,7 @@ pub async fn run_repair(
                 // Turn 2: Original teacher response
                 anthropic::Message {
                     role: anthropic::Role::Assistant,
+                    output_config: None,
                     content: vec![anthropic::RequestContent::Text {
                         text: teacher_response.clone(),
                         cache_control: None,
@@ -348,6 +350,7 @@ pub async fn run_repair(
                 // Turn 3: Repair critique and instructions
                 anthropic::Message {
                     role: anthropic::Role::User,
+                    output_config: None,
                     content: vec![anthropic::RequestContent::Text {
                         text: repair_message,
                         cache_control: None,
@@ -367,7 +370,7 @@ pub async fn run_repair(
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join("")
+                .concat()
         }
         BatchProvider::Openai => {
             let client = if args.no_batch {
@@ -389,6 +392,7 @@ pub async fn run_repair(
                     content: Some(open_ai::MessageContent::Plain(teacher_response.clone())),
                     tool_calls: vec![],
                     reasoning_content: None,
+                    reasoning_details: None,
                 },
                 // Turn 3: Repair critique and instructions
                 open_ai::RequestMessage::User {
@@ -414,13 +418,13 @@ pub async fn run_repair(
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
-                                .join(""),
+                                .concat(),
                         })
                     }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join("")
+                .concat()
         }
     };
 
@@ -549,6 +553,9 @@ mod tests {
                 tags: Vec::new(),
                 reasoning: None,
                 uncommitted_diff: String::new(),
+                recently_opened_files: Vec::new(),
+                recently_viewed_files: Vec::new(),
+                uncommitted_diff_contains_edit_history: false,
                 cursor_path: Arc::from(Path::new("src/main.rs")),
                 cursor_position: "0:0".to_string(),
                 edit_history: String::new(),

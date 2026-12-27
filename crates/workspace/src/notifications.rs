@@ -1,20 +1,22 @@
-use crate::{MultiWorkspace, SuppressNotification, Toast, Workspace};
+use crate::{
+    MultiWorkspace, SuppressNotification, Toast, Workspace, workspace_error::WorkspaceError,
+};
 use anyhow::Context as _;
 use gpui::{
-    AnyEntity, AnyView, App, AppContext as _, AsyncApp, AsyncWindowContext, ClickEvent, Context,
-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Render, ScrollHandle,
-    Task, TextStyleRefinement, UnderlineStyle, WeakEntity, svg,
+    AnyView, App, AppContext as _, AsyncApp, AsyncWindowContext, ClickEvent, Context, DismissEvent,
+    Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Render, ScrollHandle, Task,
+    TextStyleRefinement, UnderlineStyle, WeakEntity,
 };
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement, MarkdownStyle};
 use parking_lot::Mutex;
-use project::project_settings::ProjectSettings;
+use project::{LanguageServerPromptRequest, project_settings::ProjectSettings};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::{any::TypeId, time::Duration};
-use ui::{CopyButton, Tooltip, prelude::*};
+use ui::{CopyButton, LabelLike, SplitButton, SplitButtonStyle, TintColor, Tooltip, prelude::*};
 use util::ResultExt;
 
 #[derive(Default)]
@@ -68,13 +70,494 @@ pub trait Notification:
 
 pub struct SuppressEvent;
 
+struct PendingResourceApproval {
+    id: usize,
+    request: managed_resources::ResourcePermissionRequest,
+    host: Option<SharedString>,
+    store: WeakEntity<managed_resources::ManagedResourceStore>,
+    sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+    _cancellation: Task<()>,
+}
+
+pub(crate) struct ResourceApprovalNotification {
+    pending: std::collections::VecDeque<PendingResourceApproval>,
+    next_id: usize,
+    selected: usize,
+    expanded: bool,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for ResourceApprovalNotification {}
+impl EventEmitter<SuppressEvent> for ResourceApprovalNotification {}
+impl Notification for ResourceApprovalNotification {}
+
+impl Focusable for ResourceApprovalNotification {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ResourceApprovalNotification {
+    fn enqueue(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let cancellation = cx.spawn(async move |this, cx| {
+            futures::future::poll_fn(|task_cx| {
+                this.update(cx, |this, _| {
+                    this.pending
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                        .map_or(std::task::Poll::Ready(()), |entry| {
+                            entry.sender.poll_canceled(task_cx)
+                        })
+                })
+                .unwrap_or(std::task::Poll::Ready(()))
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.pending.iter().position(|entry| entry.id == id) {
+                    this.remove_request(index);
+                }
+                this.changed(cx);
+            })
+            .log_err();
+        });
+        self.pending.push_back(PendingResourceApproval {
+            id,
+            request,
+            host,
+            store,
+            sender,
+            _cancellation: cancellation,
+        });
+        cx.notify();
+    }
+
+    fn remove_request(&mut self, index: usize) -> Option<PendingResourceApproval> {
+        let entry = self.pending.remove(index)?;
+        if index < self.selected {
+            self.selected -= 1;
+        } else if index == self.selected {
+            self.selected = self.selected.min(self.pending.len().saturating_sub(1));
+            self.expanded = false;
+        }
+        Some(entry)
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.pending.len() && index != self.selected {
+            self.selected = index;
+            self.expanded = false;
+            cx.notify();
+        }
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_empty() {
+            cx.emit(DismissEvent);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        for entry in self.pending.drain(..) {
+            if entry
+                .sender
+                .send(managed_resources::ResourcePermission::Denied)
+                .is_err()
+            {
+                log::debug!("Resource approval request was cancelled");
+            }
+        }
+        self.changed(cx);
+    }
+
+    fn respond(
+        &mut self,
+        id: usize,
+        permission: managed_resources::ResourcePermission,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending
+            .get(self.selected)
+            .is_some_and(|entry| entry.id == id)
+        {
+            return;
+        }
+        if let Some(entry) = self.remove_request(self.selected) {
+            if !entry.sender.is_canceled() {
+                let permission = if remember
+                    && entry
+                        .store
+                        .update(cx, |store, cx| {
+                            store.remember_permission(&entry.request, permission, cx)
+                        })
+                        .log_err()
+                        .is_none()
+                {
+                    managed_resources::ResourcePermission::Denied
+                } else {
+                    permission
+                };
+                if entry.sender.send(permission).is_err() {
+                    log::debug!("Resource approval request was cancelled");
+                }
+            }
+        }
+        self.expanded = false;
+        self.changed(cx);
+    }
+}
+
+pub(crate) fn request_resource_approval(
+    request: managed_resources::ResourcePermissionRequest,
+    store: WeakEntity<managed_resources::ManagedResourceStore>,
+    cx: &mut App,
+) -> Task<managed_resources::ResourcePermission> {
+    use managed_resources::ResourcePermission;
+
+    let workspace = if let Some(source) = request.source() {
+        cx.windows().into_iter().find_map(|window| {
+            let window = window.downcast::<MultiWorkspace>()?;
+            let multi_workspace = window.read(cx).ok()?;
+            multi_workspace
+                .workspaces()
+                .find(|workspace| {
+                    let project = workspace.read(cx).project();
+                    if project.entity_id() == source {
+                        return true;
+                    }
+                    let project = project.read(cx);
+                    project.lsp_store().entity_id() == source
+                        || project.environment().entity_id() == source
+                        || project.agent_server_store().entity_id() == source
+                        || project.dap_store().entity_id() == source
+                        || project
+                            .lsp_store()
+                            .read(cx)
+                            .prettier_store()
+                            .is_some_and(|store| store.entity_id() == source)
+                        || project
+                            .dap_store()
+                            .read(cx)
+                            .sessions()
+                            .any(|session| session.entity_id() == source)
+                })
+                .cloned()
+        })
+    } else {
+        cx.active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<MultiWorkspace>())
+            })
+            .and_then(|window| window.read(cx).ok().map(|view| view.workspace().clone()))
+    };
+    let Some(workspace) = workspace else {
+        return Task::ready(ResourcePermission::Denied);
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.request_resource_approval(request, None, store, cx)
+    })
+}
+
 impl Workspace {
+    pub(crate) fn request_resource_approval(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        cx: &mut Context<Self>,
+    ) -> Task<managed_resources::ResourcePermission> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let existing = self
+            .notifications
+            .iter()
+            .find_map(|(_, view)| view.clone().downcast::<ResourceApprovalNotification>().ok());
+        let notification = existing.unwrap_or_else(|| {
+            let notification = cx.new(|cx| ResourceApprovalNotification {
+                pending: Default::default(),
+                next_id: 0,
+                selected: 0,
+                expanded: false,
+                focus_handle: cx.focus_handle(),
+            });
+            self.show_notification(
+                NotificationId::unique::<ResourceApprovalNotification>(),
+                cx,
+                |_| notification.clone(),
+            );
+            notification
+        });
+        notification.update(cx, |notification, cx| {
+            notification.enqueue(request, host, store, sender, cx)
+        });
+        cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .unwrap_or(managed_resources::ResourcePermission::Denied)
+        })
+    }
+}
+
+impl Render for ResourceApprovalNotification {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use managed_resources::ResourcePermission;
+        let Some(entry) = self.pending.get(self.selected) else {
+            return div().into_any_element();
+        };
+        let request = &entry.request;
+        let id = entry.id;
+        let pending_count = self.pending.len();
+        let selected = self.selected;
+        let mut text = String::new();
+        let runs = request
+            .summary()
+            .0
+            .into_iter()
+            .map(|span| {
+                use managed_resources::PermissionText;
+                let (PermissionText::Plain(value)
+                | PermissionText::Emphasis(value)
+                | PermissionText::Code(value)) = &span;
+                let mut run = window.text_style().to_run(value.len());
+                match &span {
+                    PermissionText::Emphasis(_) => run.font.weight = gpui::FontWeight::SEMIBOLD,
+                    PermissionText::Code(_) => {
+                        run.font = ThemeSettings::get_global(cx).buffer_font.clone()
+                    }
+                    PermissionText::Plain(_) => {}
+                }
+                text.push_str(value);
+                run
+            })
+            .collect();
+        let show_details = self.expanded;
+        let controls = h_flex().gap_2().flex_wrap().children(
+            [
+                ("Allow", ResourcePermission::Allowed),
+                ("Deny", ResourcePermission::Denied),
+            ]
+            .into_iter()
+            .map(|(label, permission)| {
+                let button =
+                    |remember| {
+                        Button::new(
+                            (label, usize::from(remember)),
+                            if remember { "Always" } else { label },
+                        )
+                        .label_size(LabelSize::Small)
+                        .when(!remember, |button| {
+                            button.style(ButtonStyle::Tinted(
+                                if permission == ResourcePermission::Allowed {
+                                    TintColor::Success
+                                } else {
+                                    TintColor::Error
+                                },
+                            ))
+                        })
+                        .color(if remember {
+                            Color::Muted
+                        } else if permission == ResourcePermission::Allowed {
+                            Color::Success
+                        } else {
+                            Color::Error
+                        })
+                        .when(remember, |button| {
+                            let tooltip = match request {
+                                managed_resources::ResourcePermissionRequest::Manage { .. } => format!(
+                                    "{label} this operation for this resource from any requester."
+                                ),
+                                managed_resources::ResourcePermissionRequest::ExecuteCommand { command, .. } => {
+                                    use managed_resources::NpmCommandKind;
+                                    let operations = match command.kind() {
+                                        NpmCommandKind::Install => "npm installs",
+                                        NpmCommandKind::LatestVersion => "npm registry version lookups",
+                                        NpmCommandKind::BinaryPath => "Node.js executable path lookups",
+                                        NpmCommandKind::Version => "bundled npm version checks (npm --version)",
+                                        NpmCommandKind::Run => "other npm subcommands",
+                                    };
+                                    format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                }
+                            };
+                            button.tooltip(Tooltip::text(tooltip))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond(id, permission, remember, cx)
+                        }))
+                    };
+                div().debug_selector(move || label.to_owned()).child(
+                    SplitButton::new(
+                        button(false),
+                        div()
+                            .debug_selector(move || format!("{label} Always"))
+                            .child(button(true))
+                            .into_any_element(),
+                    )
+                    .style(SplitButtonStyle::Outlined),
+                )
+            }),
+        );
+        v_flex()
+            .id("resource-approval-queue")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.dismiss(cx)))
+            .occlude()
+            .p_3()
+            .elevation_3(cx)
+            .max_h(vh(0.6, window))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                h_flex()
+                    .debug_selector(move || format!("Resource approvals: {pending_count}"))
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(Label::new("Permission required").flex_shrink_0())
+                            .when_some(entry.host.clone(), |this, host| {
+                                this.child(
+                                    div()
+                                        .id("resource-approval-host")
+                                        .debug_selector(|| "Resource approval host".to_owned())
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .tooltip(Tooltip::text(host.to_string()))
+                                        .child(
+                                            Label::new(format!("({host})"))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .truncate_middle(),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(pending_count > 1, |this| {
+                                this.child(
+                                    IconButton::new(
+                                        "previous-resource-approval",
+                                        IconName::ChevronLeft,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected == 0)
+                                    .tooltip(Tooltip::text("Previous request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select(this.selected.saturating_sub(1), cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("Approval {} of {pending_count}", selected + 1)
+                                        })
+                                        .child(
+                                            Label::new(format!(
+                                                "{} of {pending_count}",
+                                                selected + 1
+                                            ))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                        ),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "next-resource-approval",
+                                        IconName::ChevronRight,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected + 1 == pending_count)
+                                    .tooltip(Tooltip::text("Next request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.select(this.selected + 1, cx),
+                                    )),
+                                )
+                            })
+                            .child(
+                                IconButton::new("dismiss-resource-approvals", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Deny all pending requests"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                            ),
+                    ),
+            )
+            .child(LabelLike::new().child(gpui::StyledText::new(text).with_runs(runs)))
+            .child(
+                div()
+                    .debug_selector(|| "Permission details toggle".to_owned())
+                    .child(
+                        Button::new(
+                            "permission-details",
+                            if show_details {
+                                "Hide details"
+                            } else {
+                                "Details"
+                            },
+                        )
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded = !this.expanded;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when(show_details, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "Permission details".to_owned())
+                        .child(
+                            Label::new(request.details())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .child(controls)
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    pub fn has_notification(&self, id: &NotificationId) -> bool {
+        self.notifications
+            .iter()
+            .any(|(existing_id, _)| existing_id == id)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn notification_ids(&self) -> Vec<NotificationId> {
         self.notifications
             .iter()
             .map(|(id, _)| id)
             .cloned()
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn notification_views(&self) -> Vec<AnyView> {
+        self.notifications
+            .iter()
+            .map(|(_, view)| view.clone())
             .collect()
     }
 
@@ -101,39 +584,6 @@ impl Workspace {
             })
             .detach();
 
-            if let Ok(prompt) =
-                AnyEntity::from(notification.clone()).downcast::<LanguageServerPrompt>()
-            {
-                let is_prompt_without_actions = prompt
-                    .read(cx)
-                    .request
-                    .as_ref()
-                    .is_some_and(|request| request.actions.is_empty());
-
-                let dismiss_timeout_ms = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .notifications
-                    .dismiss_timeout_ms;
-
-                if is_prompt_without_actions {
-                    if let Some(dismiss_duration_ms) = dismiss_timeout_ms.filter(|&ms| ms > 0) {
-                        let task = cx.spawn({
-                            let id = id.clone();
-                            async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(dismiss_duration_ms))
-                                    .await;
-                                let _ = this.update(cx, |workspace, cx| {
-                                    workspace.dismiss_notification(&id, cx);
-                                });
-                            }
-                        });
-                        prompt.update(cx, |prompt, _| {
-                            prompt.dismiss_task = Some(task);
-                        });
-                    }
-                }
-            }
             notification.into()
         });
     }
@@ -158,24 +608,10 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn show_error<E>(&mut self, err: &E, cx: &mut Context<Self>)
-    where
-        E: std::fmt::Debug + std::fmt::Display,
-    {
-        self.show_notification(workspace_error_notification_id(), cx, |cx| {
-            cx.new(|cx| ErrorMessagePrompt::new(format!("Error: {err}"), cx))
-        });
-    }
-
-    pub fn show_portal_error(&mut self, err: String, cx: &mut Context<Self>) {
-        struct PortalError;
-
-        self.show_notification(NotificationId::unique::<PortalError>(), cx, |cx| {
+    pub fn show_error<E: WorkspaceError + 'static>(&mut self, err: E, cx: &mut Context<Self>) {
+        self.show_notification(NotificationId::unique::<E>(), cx, |cx| {
             cx.new(|cx| {
-                ErrorMessagePrompt::new(err.to_string(), cx).with_link_button(
-                    "See docs",
-                    "https://zed.dev/docs/linux#i-cant-open-any-files",
-                )
+                simple_message_notification::MessageNotification::from_workspace_error(err, cx)
             })
         });
     }
@@ -194,18 +630,17 @@ impl Workspace {
     pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
         self.dismiss_notification(&toast.id, cx);
         self.show_notification(toast.id.clone(), cx, |cx| {
-            cx.new(|cx| match toast.on_click.as_ref() {
-                Some((click_msg, on_click)) => {
-                    let on_click = on_click.clone();
-                    simple_message_notification::MessageNotification::new(toast.msg.clone(), cx)
-                        .primary_message(click_msg.clone())
-                        .primary_on_click(move |window, cx| on_click(window, cx))
-                }
-                None => {
-                    simple_message_notification::MessageNotification::new(toast.msg.clone(), cx)
-                }
+            cx.new(|cx| {
+                simple_message_notification::MessageNotification::new(toast.message, cx).when_some(
+                    toast.on_click,
+                    |this, (click_msg, on_click)| {
+                        this.primary_message(click_msg)
+                            .primary_on_click(move |window, cx| on_click(window, cx))
+                    },
+                )
             })
         });
+
         if toast.autohide {
             cx.spawn(async move |workspace, cx| {
                 cx.background_executor()
@@ -238,10 +673,6 @@ impl Workspace {
         self.suppressed_notifications.contains(&notification_id)
     }
 
-    pub fn unsuppress(&mut self, notification_id: NotificationId) {
-        self.suppressed_notifications.remove(&notification_id);
-    }
-
     pub fn show_initial_notifications(&mut self, cx: &mut Context<Self>) {
         // Allow absence of the global so that tests don't need to initialize it.
         let app_notifications = GLOBAL_APP_NOTIFICATIONS
@@ -255,6 +686,34 @@ impl Workspace {
                 build_notification(cx)
             });
         }
+    }
+
+    pub(crate) fn show_language_server_prompt(
+        &mut self,
+        request: &LanguageServerPromptRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if request.actions.is_empty()
+            && self.notifications.iter().any(|(_, view)| {
+                let Ok(prompt) = view.clone().downcast::<LanguageServerPrompt>() else {
+                    return false;
+                };
+                prompt.read(cx).request.as_ref().is_some_and(|existing| {
+                    existing.actions.is_empty()
+                        && existing.level == request.level
+                        && existing.lsp_name == request.lsp_name
+                        && existing.message == request.message
+                })
+            })
+        {
+            return;
+        }
+
+        self.show_notification(
+            NotificationId::composite::<LanguageServerPrompt>(request.id),
+            cx,
+            |cx| cx.new(|cx| LanguageServerPrompt::new(request.clone(), cx)),
+        );
     }
 }
 
@@ -275,15 +734,34 @@ impl Focusable for LanguageServerPrompt {
 impl Notification for LanguageServerPrompt {}
 
 impl LanguageServerPrompt {
-    pub fn new(request: project::LanguageServerPromptRequest, cx: &mut App) -> Self {
+    pub fn new(request: project::LanguageServerPromptRequest, cx: &mut Context<Self>) -> Self {
         let markdown = cx.new(|cx| Markdown::new(request.message.clone().into(), None, None, cx));
+        let dismiss_task = if request.actions.is_empty() {
+            ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms
+                .filter(|&duration| duration > 0)
+                .map(|dismiss_duration_ms| {
+                    cx.spawn(async move |prompt, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(dismiss_duration_ms))
+                            .await;
+                        prompt
+                            .update(cx, |prompt, cx| prompt.dismiss_notification(cx))
+                            .ok();
+                    })
+                })
+        } else {
+            None
+        };
 
         Self {
             focus_handle: cx.focus_handle(),
             request: Some(request),
             scroll_handle: ScrollHandle::new(),
             markdown,
-            dismiss_task: None,
+            dismiss_task,
         }
     }
 
@@ -402,9 +880,18 @@ impl Render for LanguageServerPrompt {
                             .text_size(TextSize::Small.rems(cx))
                             .code_block_renderer(markdown::CodeBlockRenderer::Default {
                                 copy_button_visibility: CopyButtonVisibility::Hidden,
+                                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                                 border: false,
                             })
-                            .on_url_click(|link, _, cx| cx.open_url(&link)),
+                            .on_url_click(|link, window, cx| {
+                                if let Some(workspace) = Workspace::for_window(window, cx) {
+                                    workspace.update(cx, |workspace, cx| {
+                                        workspace.open_url_or_file(&link, None, window, cx);
+                                    });
+                                } else {
+                                    cx.open_url(&link);
+                                }
+                            }),
                     )
                     .children(request.actions.iter().enumerate().map(|(ix, action)| {
                         let this_handle = cx.entity();
@@ -432,7 +919,7 @@ fn workspace_error_notification_id() -> NotificationId {
     NotificationId::unique::<WorkspaceErrorNotification>()
 }
 
-fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
+pub fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     let settings = ThemeSettings::get_global(cx);
     let ui_font_family = settings.ui_font.family.clone();
     let ui_font_fallbacks = settings.ui_font.fallbacks.clone();
@@ -468,266 +955,207 @@ fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ErrorMessagePrompt {
-    message: SharedString,
-    focus_handle: gpui::FocusHandle,
-    label_and_url_button: Option<(SharedString, SharedString)>,
-}
-
-impl ErrorMessagePrompt {
-    pub fn new<S>(message: S, cx: &mut App) -> Self
-    where
-        S: Into<SharedString>,
-    {
-        Self {
-            message: message.into(),
-            focus_handle: cx.focus_handle(),
-            label_and_url_button: None,
-        }
-    }
-
-    pub fn with_link_button<S>(mut self, label: S, url: S) -> Self
-    where
-        S: Into<SharedString>,
-    {
-        self.label_and_url_button = Some((label.into(), url.into()));
-        self
-    }
-}
-
-impl Render for ErrorMessagePrompt {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .id("error_message_prompt_notification")
-            .occlude()
-            .elevation_3(cx)
-            .items_start()
-            .justify_between()
-            .p_2()
-            .gap_2()
-            .w_full()
-            .child(
-                v_flex()
-                    .w_full()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                svg()
-                                    .size(window.text_style().font_size)
-                                    .flex_none()
-                                    .mr_2()
-                                    .mt(px(-2.0))
-                                    .map(|icon| {
-                                        icon.path(IconName::Warning.path())
-                                            .text_color(Color::Error.color(cx))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        CopyButton::new("copy-error-message", self.message.clone())
-                                            .tooltip_label("Copy Error Message"),
-                                    )
-                                    .child(
-                                        ui::IconButton::new("close", ui::IconName::Close).on_click(
-                                            cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("error_message")
-                            .max_w_96()
-                            .max_h_40()
-                            .overflow_y_scroll()
-                            .child(Label::new(self.message.clone()).size(LabelSize::Small)),
-                    )
-                    .when_some(self.label_and_url_button.clone(), |elm, (label, url)| {
-                        elm.child(
-                            div().mt_2().child(
-                                ui::Button::new("error_message_prompt_notification_button", label)
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            ),
-                        )
-                    }),
-            )
-    }
-}
-
-impl Focusable for ErrorMessagePrompt {
-    fn focus_handle(&self, _cx: &App) -> gpui::FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl EventEmitter<DismissEvent> for ErrorMessagePrompt {}
-impl EventEmitter<SuppressEvent> for ErrorMessagePrompt {}
-
-impl Notification for ErrorMessagePrompt {}
-
-#[derive(IntoElement, RegisterComponent)]
-pub struct NotificationFrame {
-    title: Option<SharedString>,
-    show_suppress_button: bool,
-    show_close_button: bool,
-    close: Option<Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
-    contents: Option<AnyElement>,
-    suffix: Option<AnyElement>,
-}
-
-impl NotificationFrame {
-    pub fn new() -> Self {
-        Self {
-            title: None,
-            contents: None,
-            suffix: None,
-            show_suppress_button: true,
-            show_close_button: true,
-            close: None,
-        }
-    }
-
-    pub fn with_title(mut self, title: Option<impl Into<SharedString>>) -> Self {
-        self.title = title.map(Into::into);
-        self
-    }
-
-    pub fn with_content(self, content: impl IntoElement) -> Self {
-        Self {
-            contents: Some(content.into_any_element()),
-            ..self
-        }
-    }
-
-    /// Determines whether the given notification ID should be suppressible
-    /// Suppressed notifications will not be shown anymore
-    pub fn show_suppress_button(mut self, show: bool) -> Self {
-        self.show_suppress_button = show;
-        self
-    }
-
-    pub fn show_close_button(mut self, show: bool) -> Self {
-        self.show_close_button = show;
-        self
-    }
-
-    pub fn on_close(self, on_close: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        Self {
-            close: Some(Box::new(on_close)),
-            ..self
-        }
-    }
-
-    pub fn with_suffix(mut self, suffix: impl IntoElement) -> Self {
-        self.suffix = Some(suffix.into_any_element());
-        self
-    }
-}
-
-impl RenderOnce for NotificationFrame {
-    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let entity = window.current_view();
-        let show_suppress_button = self.show_suppress_button;
-        let suppress = show_suppress_button && window.modifiers().shift;
-        let (close_id, close_icon) = if suppress {
-            ("suppress", IconName::Minimize)
-        } else {
-            ("close", IconName::Close)
-        };
-
-        v_flex()
-            .occlude()
-            .p_3()
-            .gap_2()
-            .elevation_3(cx)
-            .child(
-                h_flex()
-                    .gap_4()
-                    .justify_between()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .when_some(self.title.clone(), |div, title| {
-                                div.child(Label::new(title))
-                            })
-                            .child(div().max_w_96().children(self.contents)),
-                    )
-                    .when(self.show_close_button, |this| {
-                        this.on_modifiers_changed(move |_, _, cx| cx.notify(entity))
-                            .child(
-                                IconButton::new(close_id, close_icon)
-                                    .tooltip(move |_window, cx| {
-                                        if suppress {
-                                            Tooltip::with_meta(
-                                                "Suppress",
-                                                Some(&SuppressNotification),
-                                                "Click to Close",
-                                                cx,
-                                            )
-                                        } else if show_suppress_button {
-                                            Tooltip::with_meta(
-                                                "Close",
-                                                Some(&menu::Cancel),
-                                                "Shift-click to Suppress",
-                                                cx,
-                                            )
-                                        } else {
-                                            Tooltip::for_action("Close", &menu::Cancel, cx)
-                                        }
-                                    })
-                                    .on_click({
-                                        let close = self.close.take();
-                                        move |_, window, cx| {
-                                            if let Some(close) = &close {
-                                                close(&suppress, window, cx)
-                                            }
-                                        }
-                                    }),
-                            )
-                    }),
-            )
-            .children(self.suffix)
-    }
-}
-
-impl Component for NotificationFrame {}
-
 pub mod simple_message_notification {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use gpui::{
         AnyElement, DismissEvent, EventEmitter, FocusHandle, Focusable, ParentElement, Render,
-        ScrollHandle, SharedString, Styled,
+        ScrollHandle, SharedString, Styled, Task,
     };
-    use ui::{WithScrollbar, prelude::*};
+    use ui::{
+        ContextMenu, CopyButton, PopoverMenu, SplitButton, SplitButtonStyle, Tooltip,
+        WithScrollbar, prelude::*,
+    };
+    use util::ResultExt as _;
 
-    use crate::notifications::NotificationFrame;
+    use crate::SuppressNotification;
+    use crate::workspace_error::{
+        ActionIcon, ErrorAction, ErrorActionHandler, ErrorSeverity, WorkspaceError,
+    };
 
     use super::{Notification, SuppressEvent};
 
+    const FADE_OUT_DURATION: Duration = Duration::from_secs(2);
+    const FADE_TO_FULL_OPACITY_DURATION: Duration = Duration::from_millis(200);
+
+    pub(super) struct AutoHideState {
+        remaining_dismiss_duration: Duration,
+        timer_started: Option<Instant>,
+        hovered: bool,
+        fade: Option<AutoHideFade>,
+        task: Option<Task<()>>,
+    }
+
+    enum AutoHideFade {
+        FadingOut {
+            started_at: Instant,
+        },
+        FadingIn {
+            started_at: Instant,
+            start_opacity: f32,
+        },
+    }
+
+    impl AutoHideState {
+        fn new(duration: Duration, cx: &mut Context<MessageNotification>) -> Self {
+            let mut this = Self {
+                remaining_dismiss_duration: duration,
+                timer_started: None,
+                hovered: false,
+                fade: None,
+                task: None,
+            };
+            this.schedule(cx);
+            this
+        }
+
+        fn schedule(&mut self, cx: &mut Context<MessageNotification>) {
+            if self.task.is_some() || self.hovered {
+                return;
+            }
+
+            let duration = self.remaining_dismiss_duration;
+            self.timer_started = Some(Instant::now());
+            self.task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                if let Err(error) = this.update(cx, |this, cx| {
+                    if let Some(auto_hide) = this.auto_hide.as_mut() {
+                        auto_hide.finish_timer();
+                        if !auto_hide.hovered {
+                            if cx.reduce_motion() {
+                                cx.emit(DismissEvent);
+                            } else {
+                                auto_hide.start_fading_out();
+                                cx.notify();
+                            }
+                        }
+                    }
+                }) {
+                    log::error!("failed to update auto-hiding notification: {error:?}");
+                }
+            }));
+        }
+
+        fn set_hovered(&mut self, hovered: bool, cx: &mut Context<MessageNotification>) {
+            if self.hovered == hovered {
+                return;
+            }
+
+            self.hovered = hovered;
+            if hovered {
+                self.remaining_dismiss_duration = self.remaining_dismiss_duration();
+                self.timer_started = None;
+                self.task.take();
+
+                if matches!(self.fade, Some(AutoHideFade::FadingOut { .. })) {
+                    let start_opacity = self.opacity();
+                    self.fade = Some(AutoHideFade::FadingIn {
+                        started_at: Instant::now(),
+                        start_opacity,
+                    });
+                }
+            } else {
+                if matches!(self.fade, Some(AutoHideFade::FadingIn { .. })) {
+                    self.fade = None;
+                }
+                self.schedule(cx);
+            }
+            cx.notify();
+        }
+
+        fn refresh_animation(&mut self) -> bool {
+            match self.fade {
+                Some(AutoHideFade::FadingOut { started_at })
+                    if started_at.elapsed() >= FADE_OUT_DURATION =>
+                {
+                    true
+                }
+                Some(AutoHideFade::FadingIn { started_at, .. })
+                    if started_at.elapsed() >= FADE_TO_FULL_OPACITY_DURATION =>
+                {
+                    self.fade = None;
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        fn needs_animation_frame(&self) -> bool {
+            self.fade.is_some()
+        }
+
+        fn opacity(&self) -> f32 {
+            match self.fade {
+                Some(AutoHideFade::FadingOut { started_at }) => {
+                    1.0 - duration_progress(started_at.elapsed(), FADE_OUT_DURATION)
+                }
+                Some(AutoHideFade::FadingIn {
+                    started_at,
+                    start_opacity,
+                }) => {
+                    let progress =
+                        duration_progress(started_at.elapsed(), FADE_TO_FULL_OPACITY_DURATION);
+                    start_opacity + (1.0 - start_opacity) * progress
+                }
+                None => 1.0,
+            }
+        }
+
+        fn finish_timer(&mut self) {
+            self.task.take();
+            self.timer_started = None;
+            self.remaining_dismiss_duration = Duration::ZERO;
+        }
+
+        fn start_fading_out(&mut self) {
+            self.fade = Some(AutoHideFade::FadingOut {
+                started_at: Instant::now(),
+            });
+        }
+
+        fn remaining_dismiss_duration(&self) -> Duration {
+            self.timer_started
+                .map_or(self.remaining_dismiss_duration, |timer_started| {
+                    self.remaining_dismiss_duration
+                        .saturating_sub(timer_started.elapsed())
+                })
+        }
+    }
+
+    fn duration_progress(elapsed: Duration, duration: Duration) -> f32 {
+        if duration.is_zero() {
+            1.0
+        } else {
+            (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.0)
+        }
+    }
+
+    #[derive(RegisterComponent)]
     pub struct MessageNotification {
         focus_handle: FocusHandle,
         build_content: Box<dyn Fn(&mut Window, &mut Context<Self>) -> AnyElement>,
+        button_style: Option<ButtonStyle>,
+        content_icon: Option<IconName>,
+        content_icon_color: Option<Color>,
+        secondary_content: Option<SharedString>,
+        copy_text: Option<SharedString>,
         primary_message: Option<SharedString>,
-        primary_icon: Option<IconName>,
+        primary_icon: Option<ActionIcon>,
         primary_icon_color: Option<Color>,
         primary_on_click: Option<Arc<dyn Fn(&mut Window, &mut Context<Self>)>>,
         secondary_message: Option<SharedString>,
-        secondary_icon: Option<IconName>,
+        secondary_icon: Option<ActionIcon>,
         secondary_icon_color: Option<Color>,
         secondary_on_click: Option<Arc<dyn Fn(&mut Window, &mut Context<Self>)>>,
+        secondary_menu_entries: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut Context<Self>)>)>,
         more_info_message: Option<SharedString>,
         more_info_url: Option<Arc<str>>,
         show_close_button: bool,
         show_suppress_button: bool,
         title: Option<SharedString>,
         scroll_handle: ScrollHandle,
+        auto_hide: Option<AutoHideState>,
     }
 
     impl Focusable for MessageNotification {
@@ -740,6 +1168,8 @@ pub mod simple_message_notification {
     impl EventEmitter<SuppressEvent> for MessageNotification {}
 
     impl Notification for MessageNotification {}
+
+    impl FluentBuilder for MessageNotification {}
 
     impl MessageNotification {
         pub fn new<S>(message: S, cx: &mut App) -> MessageNotification
@@ -758,6 +1188,11 @@ pub mod simple_message_notification {
         {
             Self {
                 build_content: Box::new(content),
+                button_style: None,
+                content_icon: None,
+                content_icon_color: None,
+                secondary_content: None,
+                copy_text: None,
                 primary_message: None,
                 primary_icon: None,
                 primary_icon_color: None,
@@ -766,6 +1201,7 @@ pub mod simple_message_notification {
                 secondary_icon: None,
                 secondary_icon_color: None,
                 secondary_on_click: None,
+                secondary_menu_entries: Vec::new(),
                 more_info_message: None,
                 more_info_url: None,
                 show_close_button: true,
@@ -773,7 +1209,13 @@ pub mod simple_message_notification {
                 title: None,
                 focus_handle: cx.focus_handle(),
                 scroll_handle: ScrollHandle::new(),
+                auto_hide: None,
             }
+        }
+
+        pub fn button_style(mut self, style: ButtonStyle) -> Self {
+            self.button_style = Some(style);
+            self
         }
 
         pub fn primary_message<S>(mut self, message: S) -> Self
@@ -784,8 +1226,15 @@ pub mod simple_message_notification {
             self
         }
 
+        /// Show `icon` at the start (left) of the primary action button label.
         pub fn primary_icon(mut self, icon: IconName) -> Self {
-            self.primary_icon = Some(icon);
+            self.primary_icon = Some(ActionIcon::start(icon));
+            self
+        }
+
+        /// Show `icon` at the end (right) of the primary action button label.
+        pub fn primary_end_icon(mut self, icon: IconName) -> Self {
+            self.primary_icon = Some(ActionIcon::end(icon));
             self
         }
 
@@ -818,8 +1267,15 @@ pub mod simple_message_notification {
             self
         }
 
+        /// Show `icon` at the start (left) of the secondary action button label.
         pub fn secondary_icon(mut self, icon: IconName) -> Self {
-            self.secondary_icon = Some(icon);
+            self.secondary_icon = Some(ActionIcon::start(icon));
+            self
+        }
+
+        /// Show `icon` at the end (right) of the secondary action button label.
+        pub fn secondary_end_icon(mut self, icon: IconName) -> Self {
+            self.secondary_icon = Some(ActionIcon::end(icon));
             self
         }
 
@@ -836,12 +1292,50 @@ pub mod simple_message_notification {
             self
         }
 
-        pub fn secondary_on_click_arc<F>(mut self, on_click: Arc<F>) -> Self
+        /// Adds an entry to a dropdown attached to the secondary action button,
+        /// turning it into a split button. Like the buttons themselves, choosing
+        /// an entry dismisses the notification.
+        pub fn secondary_menu_entry<S, F>(mut self, label: S, on_click: F) -> Self
         where
+            S: Into<SharedString>,
             F: 'static + Fn(&mut Window, &mut Context<Self>),
         {
-            self.secondary_on_click = Some(on_click);
+            self.secondary_menu_entries
+                .push((label.into(), Arc::new(on_click)));
             self
+        }
+
+        fn render_secondary_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+            let notification = cx.weak_entity();
+            let entries = self.secondary_menu_entries.clone();
+            PopoverMenu::new(("notification-secondary-menu", cx.entity_id()))
+                .trigger_with_tooltip(
+                    IconButton::new(
+                        ("notification-secondary-menu-trigger", cx.entity_id()),
+                        IconName::ChevronDown,
+                    )
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Muted),
+                    Tooltip::text("More Options"),
+                )
+                .menu(move |window, cx| {
+                    let entries = entries.clone();
+                    let notification = notification.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        entries.into_iter().fold(menu, |menu, (label, on_click)| {
+                            let notification = notification.clone();
+                            menu.entry(label, None, move |window, cx| {
+                                notification
+                                    .update(cx, |this, cx| {
+                                        on_click(window, cx);
+                                        this.dismiss(cx);
+                                    })
+                                    .log_err();
+                            })
+                        })
+                    }))
+                })
+                .into_any_element()
         }
 
         pub fn more_info_message<S>(mut self, message: S) -> Self
@@ -883,97 +1377,590 @@ pub mod simple_message_notification {
             self.title = Some(title.into());
             self
         }
+
+        pub fn content_icon(mut self, icon: IconName, color: Color) -> Self {
+            self.content_icon = Some(icon);
+            self.content_icon_color = Some(color);
+            self
+        }
+
+        pub fn secondary_content<S: Into<SharedString>>(mut self, text: S) -> Self {
+            self.secondary_content = Some(text.into());
+            self
+        }
+
+        pub fn copy_text<S: Into<SharedString>>(mut self, text: S) -> Self {
+            self.copy_text = Some(text.into());
+            self
+        }
+
+        /// The text copied to the clipboard; for error notifications, the full message.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn copied_text(&self) -> Option<&SharedString> {
+            self.copy_text.as_ref()
+        }
+
+        fn auto_dismiss(mut self, severity: ErrorSeverity, cx: &mut Context<Self>) -> Self {
+            if let Some(delay) = severity.auto_dismiss_delay() {
+                self.auto_hide = Some(AutoHideState::new(delay, cx));
+            }
+            self
+        }
+
+        pub fn from_workspace_error<E: WorkspaceError>(error: E, cx: &mut Context<Self>) -> Self {
+            let primary_message = error.primary_message();
+            let severity = error.severity();
+            let primary_action = error.primary_action();
+            let secondary_action = error.secondary_action();
+
+            Self::new(primary_message.clone(), cx)
+                .content_icon(IconName::Warning, Color::Error)
+                .button_style(ButtonStyle::Outlined)
+                .copy_text(primary_message)
+                .show_suppress_button(false)
+                .when_some(error.secondary_message(), |this, text| {
+                    this.secondary_content(text)
+                })
+                .map(|this| {
+                    let ErrorAction {
+                        label,
+                        icon,
+                        tooltip: _,
+                        handler,
+                    } = primary_action;
+
+                    this.primary_message(label)
+                        .when_some(icon, |this, icon| match icon.position {
+                            IconPosition::Start => this.primary_icon(icon.name),
+                            IconPosition::End => this.primary_end_icon(icon.name),
+                        })
+                        .map(|this| match handler {
+                            ErrorActionHandler::Action(action) => {
+                                this.primary_on_click(move |window, cx| {
+                                    window.dispatch_action(action.boxed_clone(), cx);
+                                })
+                            }
+                            ErrorActionHandler::Dismiss => {
+                                this.primary_on_click(move |_, cx| cx.emit(DismissEvent))
+                            }
+                        })
+                })
+                .when_some(secondary_action, |this, action| {
+                    let ErrorAction {
+                        label,
+                        icon,
+                        tooltip: _,
+                        handler,
+                    } = action;
+
+                    this.secondary_message(label)
+                        .when_some(icon, |this, icon| match icon.position {
+                            IconPosition::Start => this.secondary_icon(icon.name),
+                            IconPosition::End => this.secondary_end_icon(icon.name),
+                        })
+                        .map(|this| match handler {
+                            ErrorActionHandler::Action(handler) => {
+                                this.secondary_on_click(move |window, cx| {
+                                    window.dispatch_action(handler.boxed_clone(), cx);
+                                })
+                            }
+                            ErrorActionHandler::Dismiss => {
+                                this.secondary_on_click(move |_, cx| cx.emit(DismissEvent))
+                            }
+                        })
+                })
+                .auto_dismiss(severity, cx)
+        }
+
+        fn on_hover_changed(&mut self, hovering: bool, cx: &mut Context<Self>) {
+            if let Some(auto_hide) = self.auto_hide.as_mut() {
+                auto_hide.set_hovered(hovering, cx);
+            }
+        }
+
+        fn opacity(&self) -> f32 {
+            self.auto_hide
+                .as_ref()
+                .map_or(1.0, |auto_hide| auto_hide.opacity())
+        }
+
+        fn needs_animation_frame(&self) -> bool {
+            self.auto_hide
+                .as_ref()
+                .is_some_and(|auto_hide| auto_hide.needs_animation_frame())
+        }
     }
 
     impl Render for MessageNotification {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            NotificationFrame::new()
-                .with_title(self.title.clone())
-                .with_content(
-                    div()
-                        .child(
-                            div()
-                                .id("message-notification-content")
-                                .max_h(vh(0.6, window))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll_handle.clone())
-                                .child((self.build_content)(window, cx)),
-                        )
-                        .vertical_scrollbar_for(&self.scroll_handle, window, cx),
-                )
-                .show_close_button(self.show_close_button)
-                .show_suppress_button(self.show_suppress_button)
-                .on_close(cx.listener(|_, suppress, _, cx| {
-                    if *suppress {
-                        cx.emit(SuppressEvent);
+            if self
+                .auto_hide
+                .as_mut()
+                .is_some_and(|auto_hide| auto_hide.refresh_animation())
+            {
+                cx.emit(DismissEvent);
+            }
+
+            if self.needs_animation_frame() && !cx.reduce_motion() {
+                window.request_animation_frame();
+            }
+
+            let opacity = self.opacity();
+            let has_auto_hide = self.auto_hide.is_some();
+            let entity = window.current_view();
+            let show_suppress_button = self.show_suppress_button;
+            let show_close_button = self.show_close_button;
+            let suppress = show_suppress_button && window.modifiers().shift;
+            let (close_id, close_icon) = if suppress {
+                ("suppress", IconName::Minimize)
+            } else {
+                ("close", IconName::Close)
+            };
+
+            let main_content = (self.build_content)(window, cx);
+            let line_height = window.line_height();
+
+            let copy_text = self.copy_text.clone();
+            let header_actions = h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .when_some(copy_text, |el, text| {
+                    el.child(
+                        CopyButton::new("copy-notification-message", text)
+                            .tooltip_label("Copy Message"),
+                    )
+                })
+                .when(show_close_button, |el| {
+                    el.child(
+                        IconButton::new(close_id, close_icon)
+                            .tooltip(move |_window, cx| {
+                                if suppress {
+                                    Tooltip::with_meta(
+                                        "Suppress",
+                                        Some(&SuppressNotification),
+                                        "Click to Close",
+                                        cx,
+                                    )
+                                } else if show_suppress_button {
+                                    Tooltip::with_meta(
+                                        "Close",
+                                        Some(&menu::Cancel),
+                                        "Shift-click to Suppress",
+                                        cx,
+                                    )
+                                } else {
+                                    Tooltip::for_action("Close", &menu::Cancel, cx)
+                                }
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if suppress {
+                                    cx.emit(SuppressEvent);
+                                } else {
+                                    cx.emit(DismissEvent);
+                                }
+                            })),
+                    )
+                });
+
+            let has_suffix = self.primary_message.is_some()
+                || self.secondary_message.is_some()
+                || self.more_info_message.is_some();
+
+            let suffix = h_flex()
+                .gap_1()
+                .children(self.primary_message.iter().map(|message| {
+                    Button::new(("notification-primary", cx.entity_id()), message.clone())
+                        .when_some(self.button_style, |button, style| button.style(style))
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(on_click) = this.primary_on_click.as_ref() {
+                                (on_click)(window, cx)
+                            };
+                            this.dismiss(cx)
+                        }))
+                        .when_some(self.primary_icon, |button, icon| {
+                            let element = Icon::new(icon.name)
+                                .size(IconSize::Small)
+                                .color(self.primary_icon_color.unwrap_or(Color::Muted));
+                            match icon.position {
+                                IconPosition::Start => button.start_icon(element),
+                                IconPosition::End => button.end_icon(element),
+                            }
+                        })
+                }))
+                .children(self.secondary_message.clone().map(|message| {
+                    let button = Button::new(("notification-secondary", cx.entity_id()), message)
+                        .when_some(self.button_style, |button, style| button.style(style))
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(on_click) = this.secondary_on_click.as_ref() {
+                                (on_click)(window, cx)
+                            };
+                            this.dismiss(cx)
+                        }))
+                        .when_some(self.secondary_icon, |button, icon| {
+                            let element = Icon::new(icon.name)
+                                .size(IconSize::Small)
+                                .color(self.secondary_icon_color.unwrap_or(Color::Muted));
+                            match icon.position {
+                                IconPosition::Start => button.start_icon(element),
+                                IconPosition::End => button.end_icon(element),
+                            }
+                        });
+                    if self.secondary_menu_entries.is_empty() {
+                        button.into_any_element()
                     } else {
-                        cx.emit(DismissEvent);
+                        SplitButton::new(button, self.render_secondary_menu(cx))
+                            .style(SplitButtonStyle::Transparent)
+                            .into_any_element()
                     }
                 }))
-                .with_suffix(
-                    h_flex()
-                        .gap_1()
-                        .children(self.primary_message.iter().map(|message| {
-                            let mut button = Button::new(message.clone(), message.clone())
-                                .label_size(LabelSize::Small)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(on_click) = this.primary_on_click.as_ref() {
-                                        (on_click)(window, cx)
-                                    };
-                                    this.dismiss(cx)
-                                }));
+                .child(
+                    h_flex().w_full().justify_end().children(
+                        self.more_info_message
+                            .iter()
+                            .zip(self.more_info_url.iter())
+                            .map(|(message, url)| {
+                                let url = url.clone();
+                                Button::new(message.clone(), message.clone())
+                                    .label_size(LabelSize::Small)
+                                    .end_icon(
+                                        Icon::new(IconName::ArrowUpRight)
+                                            .size(IconSize::Indicator)
+                                            .color(Color::Muted),
+                                    )
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.open_url(&url);
+                                    }))
+                            }),
+                    ),
+                );
 
-                            if let Some(icon) = self.primary_icon {
-                                button = button.start_icon(
-                                    Icon::new(icon)
-                                        .size(IconSize::Small)
-                                        .color(self.primary_icon_color.unwrap_or(Color::Muted)),
-                                );
-                            }
-
-                            button
-                        }))
-                        .children(self.secondary_message.iter().map(|message| {
-                            let mut button = Button::new(message.clone(), message.clone())
-                                .label_size(LabelSize::Small)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(on_click) = this.secondary_on_click.as_ref() {
-                                        (on_click)(window, cx)
-                                    };
-                                    this.dismiss(cx)
-                                }));
-
-                            if let Some(icon) = self.secondary_icon {
-                                button = button.start_icon(
-                                    Icon::new(icon)
-                                        .size(IconSize::Small)
-                                        .color(self.secondary_icon_color.unwrap_or(Color::Muted)),
-                                );
-                            }
-
-                            button
-                        }))
+            // Wrap the icon to vertically align with the first line of the primary
+            // message (mirrors `ui::Callout`'s alignment pattern). The body, secondary
+            // text and suffix all share a single column to the right of the icon so
+            // they line up under one another even when an icon is present.
+            let body = h_flex()
+                .gap_2()
+                .items_start()
+                .when_some(
+                    self.content_icon.zip(self.content_icon_color),
+                    |el, (icon, color)| {
+                        el.child(
+                            h_flex()
+                                .h(line_height)
+                                .justify_center()
+                                .child(Icon::new(icon).size(IconSize::Small).color(color)),
+                        )
+                    },
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
                         .child(
-                            h_flex().w_full().justify_end().children(
-                                self.more_info_message
-                                    .iter()
-                                    .zip(self.more_info_url.iter())
-                                    .map(|(message, url)| {
-                                        let url = url.clone();
-                                        Button::new(message.clone(), message.clone())
-                                            .label_size(LabelSize::Small)
-                                            .end_icon(
-                                                Icon::new(IconName::ArrowUpRight)
-                                                    .size(IconSize::Indicator)
-                                                    .color(Color::Muted),
-                                            )
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.open_url(&url);
-                                            }))
-                                    }),
-                            ),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .child(
+                                            div()
+                                                .id("message-notification-content")
+                                                .max_h(vh(0.6, window))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.scroll_handle)
+                                                .child(main_content),
+                                        )
+                                        .vertical_scrollbar_for(&self.scroll_handle, window, cx),
+                                )
+                                .when_some(self.secondary_content.clone(), |el, secondary| {
+                                    el.child(
+                                        Label::new(secondary)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .when(has_suffix, |this| this.child(suffix)),
+                );
+
+            div()
+                .id("message-notification-wrapper")
+                .opacity(opacity)
+                .child(
+                    v_flex()
+                        .id(("notification-frame", entity))
+                        .occlude()
+                        .when(has_auto_hide, |this| {
+                            this.on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                                this.on_hover_changed(*hovered, cx);
+                            }))
+                        })
+                        .when(show_close_button, |this| {
+                            this.on_modifiers_changed(move |_, _, cx| cx.notify(entity))
+                        })
+                        .p_3()
+                        .gap_2()
+                        .elevation_3(cx)
+                        .child(
+                            h_flex()
+                                .gap_4()
+                                .justify_between()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .when_some(self.title.clone(), |div, title| {
+                                            div.child(Label::new(title))
+                                        })
+                                        .child(div().max_w_96().child(body)),
+                                )
+                                .child(header_actions),
                         ),
                 )
+        }
+    }
+
+    impl Component for MessageNotification {
+        fn scope() -> ComponentScope {
+            ComponentScope::Notification
+        }
+
+        fn description() -> &'static str {
+            "A workspace notification that surfaces a message in a framed container, with an \
+            optional title, secondary message, copy button, and primary/secondary action buttons."
+        }
+
+        fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
+            let normal =
+                cx.new(|cx| MessageNotification::new("A regular informational notification.", cx));
+
+            let with_title = cx.new(|cx| {
+                MessageNotification::new("Some informational content for the user.", cx)
+                    .with_title("Notification Title")
+            });
+
+            let with_primary_action = cx.new(|cx| {
+                MessageNotification::new("A new version of Zed is available for download.", cx)
+                    .with_title("Update Available")
+                    .primary_message("Restart Now")
+                    .primary_icon(IconName::ArrowCircle)
+            });
+
+            let with_end_icon_action = cx.new(|cx| {
+                MessageNotification::new("Release notes for this version are available online.", cx)
+                    .with_title("What’s New")
+                    .primary_message("Read Release Notes")
+                    .primary_end_icon(IconName::ArrowUpRight)
+            });
+
+            // Mirrors the shape of notifications such as the keymap parse error: a long,
+            // multi-line message followed by a primary action button. Useful for catching
+            // regressions where the action row overlaps or is clipped by the content above.
+            let with_long_content_and_action = cx.new(|cx| {
+                let long_message = "Errors in user keymap file. In section with context = \
+                    \"Workspace\":\n\
+                    • In binding \"ctrl-r\", expected two-element array of [name, input], \
+                    found [\"editor::Apply\"].\n\
+                    • In binding \"ctrl-shift-r\", action \"editor::Reload\" is not registered.";
+                MessageNotification::new(long_message, cx)
+                    .primary_message("Open Keymap File")
+                    .primary_icon(IconName::Settings)
+            });
+
+            struct PreviewError;
+            impl WorkspaceError for PreviewError {
+                fn primary_message(&self) -> SharedString {
+                    "Something went wrong while loading your project.".into()
+                }
+
+                fn primary_action(&self) -> ErrorAction {
+                    ErrorAction::dismiss()
+                }
+
+                fn secondary_message(&self) -> Option<SharedString> {
+                    Some("Check your network connection and try again.".into())
+                }
+                fn severity(&self) -> ErrorSeverity {
+                    ErrorSeverity::Error
+                }
+            }
+            let error_state =
+                cx.new(|cx| MessageNotification::from_workspace_error(PreviewError, cx));
+
+            let close_only = cx
+                .new(|cx| MessageNotification::new("Default header with just a close button.", cx));
+
+            let copy_and_close = cx.new(|cx| {
+                let msg: SharedString = "This message can be copied to the clipboard.".into();
+                MessageNotification::new(msg.clone(), cx).copy_text(msg)
+            });
+
+            let no_close = cx.new(|cx| {
+                MessageNotification::new("This notification can't be closed manually.", cx)
+                    .show_close_button(false)
+            });
+
+            // --- Workspace errors ---
+            // These showcase common shapes of [`WorkspaceError`]. They are intentionally
+            // [`ErrorSeverity::Critical`] so they never auto-dismiss in the preview, which
+            // would otherwise make them disappear mid-inspection.
+
+            struct BasicError;
+            impl WorkspaceError for BasicError {
+                fn primary_message(&self) -> SharedString {
+                    "Failed to save the file.".into()
+                }
+                fn primary_action(&self) -> ErrorAction {
+                    ErrorAction::dismiss()
+                }
+                fn severity(&self) -> ErrorSeverity {
+                    ErrorSeverity::Critical
+                }
+            }
+
+            struct LanguageServerError;
+            impl WorkspaceError for LanguageServerError {
+                fn primary_message(&self) -> SharedString {
+                    "Error: Prepare rename via rust-analyzer failed: No references found at position"
+                        .into()
+                }
+                fn secondary_message(&self) -> Option<SharedString> {
+                    None
+                }
+                fn primary_action(&self) -> ErrorAction {
+                    ErrorAction::dismiss()
+                }
+                fn severity(&self) -> ErrorSeverity {
+                    ErrorSeverity::Critical
+                }
+            }
+
+            // Mirrors the shape of [`super::super::PortalError`]: a critical error with a
+            // documentation link as its primary action.
+            struct PortalSetupError;
+            impl WorkspaceError for PortalSetupError {
+                fn primary_message(&self) -> SharedString {
+                    "Linux desktop portal initialization failed.".into()
+                }
+                fn secondary_message(&self) -> Option<SharedString> {
+                    Some("Zed needs an xdg-desktop-portal implementation to open files.".into())
+                }
+                fn severity(&self) -> ErrorSeverity {
+                    ErrorSeverity::Critical
+                }
+                fn primary_action(&self) -> ErrorAction {
+                    ErrorAction::link(
+                        "See Docs",
+                        "https://zed.dev/docs/linux#i-cant-open-any-files",
+                    )
+                }
+            }
+
+            // Has both a primary action (link) and a secondary action (dismiss), so the
+            // preview exercises the full button row.
+            struct UpdateRequiredError;
+            impl WorkspaceError for UpdateRequiredError {
+                fn primary_message(&self) -> SharedString {
+                    "An update is required to continue using Zed AI.".into()
+                }
+                fn severity(&self) -> ErrorSeverity {
+                    ErrorSeverity::Critical
+                }
+                fn primary_action(&self) -> ErrorAction {
+                    ErrorAction::link("Update Zed", "https://zed.dev/releases")
+                }
+                fn secondary_action(&self) -> Option<ErrorAction> {
+                    Some(ErrorAction::dismiss())
+                }
+            }
+
+            let basic_error =
+                cx.new(|cx| MessageNotification::from_workspace_error(BasicError, cx));
+            let detailed_error =
+                cx.new(|cx| MessageNotification::from_workspace_error(LanguageServerError, cx));
+            let docs_error =
+                cx.new(|cx| MessageNotification::from_workspace_error(PortalSetupError, cx));
+            let update_error =
+                cx.new(|cx| MessageNotification::from_workspace_error(UpdateRequiredError, cx));
+
+            let container = || div().w(px(440.));
+
+            v_flex()
+                .gap_6()
+                .p_4()
+                .children(vec![
+                    example_group_with_title(
+                        "States",
+                        vec![
+                            single_example("Normal", container().child(normal).into_any_element()),
+                            single_example(
+                                "With Title",
+                                container().child(with_title).into_any_element(),
+                            ),
+                            single_example(
+                                "With Primary Action (start icon)",
+                                container().child(with_primary_action).into_any_element(),
+                            ),
+                            single_example(
+                                "With Primary Action (end icon)",
+                                container().child(with_end_icon_action).into_any_element(),
+                            ),
+                            single_example(
+                                "Long Content + Primary Action",
+                                container()
+                                    .child(with_long_content_and_action)
+                                    .into_any_element(),
+                            ),
+                            single_example(
+                                "Error",
+                                container().child(error_state).into_any_element(),
+                            ),
+                        ],
+                    ),
+                    example_group_with_title(
+                        "Header Actions (top right)",
+                        vec![
+                            single_example(
+                                "Close Only",
+                                container().child(close_only).into_any_element(),
+                            ),
+                            single_example(
+                                "Copy + Close",
+                                container().child(copy_and_close).into_any_element(),
+                            ),
+                            single_example(
+                                "No Close",
+                                container().child(no_close).into_any_element(),
+                            ),
+                        ],
+                    ),
+                    example_group_with_title(
+                        "Workspace Errors",
+                        vec![
+                            single_example(
+                                "Basic",
+                                container().child(basic_error).into_any_element(),
+                            ),
+                            single_example(
+                                "With Secondary Message",
+                                container().child(detailed_error).into_any_element(),
+                            ),
+                            single_example(
+                                "With Documentation Link",
+                                container().child(docs_error).into_any_element(),
+                            ),
+                            single_example(
+                                "With Primary + Secondary Action",
+                                container().child(update_error).into_any_element(),
+                            ),
+                        ],
+                    ),
+                ])
+                .into_any_element()
         }
     }
 }
@@ -1116,7 +2103,7 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("Showing error notification in workspace: {err:?}");
-                workspace.show_error(&err, cx);
+                workspace.show_error(format!("Error: {err}"), cx);
                 None
             }
         }
@@ -1131,8 +2118,9 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("{err:?}");
+                let message = format!("Error: {err}");
                 workspace
-                    .update(cx, |workspace, cx| workspace.show_error(&err, cx))
+                    .update(cx, |workspace, cx| workspace.show_error(message, cx))
                     .ok();
                 None
             }
@@ -1143,13 +2131,15 @@ where
         match self {
             Ok(value) => Some(value),
             Err(err) => {
-                let message: SharedString = format!("Error: {err}").into();
+                let message = format!("Error: {err}");
                 log::error!("Showing error notification in app: {message}");
                 show_app_notification(workspace_error_notification_id(), cx, {
                     move |cx| {
                         cx.new({
                             let message = message.clone();
-                            move |cx| ErrorMessagePrompt::new(message, cx)
+                            move |cx| {
+                                simple_message_notification::MessageNotification::from_workspace_error(message, cx)
+                            }
                         })
                     }
                 });
@@ -1228,7 +2218,7 @@ where
                         display.push('.');
                     }
                     let detail = f(err, window, cx).unwrap_or(display);
-                    window.prompt(PromptLevel::Critical, &msg, Some(&detail), &["Ok"], cx)
+                    window.prompt(PromptLevel::Critical, &msg, Some(&detail), &["OK"], cx)
                 }) {
                     prompt.await.ok();
                 }
@@ -1252,12 +2242,116 @@ where
 #[cfg(test)]
 mod tests {
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
+    use lsp::MessageActionItem;
     use project::{LanguageServerPromptRequest, Project};
+    use std::collections::HashMap;
 
     use crate::tests::init_test;
 
     use super::*;
+
+    #[gpui::test]
+    async fn resource_approval_routes_to_originating_project(cx: &mut TestAppContext) {
+        use managed_resources::{
+            ExecutionBillRoot, NpmResourceId, ResourceExecutionBill, ResourceId,
+            ResourcePermission, ResourcePermissionRequest,
+        };
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let active_project = Project::test(fs.clone(), [], cx).await;
+        let originating_project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(active_project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let active = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
+        let origin = cx.update(|window, cx| {
+            cx.new(|cx| Workspace::test_new(originating_project.clone(), window, cx))
+        });
+        multi_workspace.update_in(cx, |view, window, cx| view.add(origin.clone(), window, cx));
+        let store = cx.update(|_, cx| crate::AppState::create_managed_resources(fs, cx));
+        let sources = originating_project.read_with(cx, |project, _| {
+            [
+                originating_project.entity_id(),
+                project.lsp_store().entity_id(),
+                project.environment().entity_id(),
+                project.agent_server_store().entity_id(),
+                project.dap_store().entity_id(),
+            ]
+        });
+        for source in sources.into_iter().map(Some).chain([None]) {
+            let task = cx.cx.update(|cx| {
+                request_resource_approval(
+                    ResourcePermissionRequest::Manage {
+                        resource: ResourceId::Npm {
+                            payload: NpmResourceId {
+                                name: "node".into(),
+                            },
+                        },
+                        bill: ResourceExecutionBill {
+                            root: ExecutionBillRoot::LanguageServer {
+                                name: "test".into(),
+                            },
+                            reasoning: vec![],
+                            source,
+                        },
+                    },
+                    store.downgrade(),
+                    cx,
+                )
+            });
+            let (expected, other) = if source.is_some() {
+                (&origin, &active)
+            } else {
+                (&active, &origin)
+            };
+            other.read_with(cx, |workspace, _| {
+                assert!(workspace.notifications.is_empty())
+            });
+            let notification = expected.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.notifications.len(), 1);
+                workspace.notifications[0]
+                    .1
+                    .clone()
+                    .downcast::<ResourceApprovalNotification>()
+                    .expect("resource approval notification")
+            });
+            notification.update(cx, |notification, cx| notification.dismiss(cx));
+            assert_eq!(task.await, ResourcePermission::Denied);
+            cx.run_until_parked();
+        }
+
+        let closed_source = cx.new(|_| ()).entity_id();
+        let task = cx.cx.update(|cx| {
+            request_resource_approval(
+                ResourcePermissionRequest::Manage {
+                    resource: ResourceId::Npm {
+                        payload: NpmResourceId {
+                            name: "node".into(),
+                        },
+                    },
+                    bill: ResourceExecutionBill {
+                        root: ExecutionBillRoot::LanguageServer {
+                            name: "closed".into(),
+                        },
+                        reasoning: vec![],
+                        source: Some(closed_source),
+                    },
+                },
+                store.downgrade(),
+                cx,
+            )
+        });
+        assert_eq!(task.await, ResourcePermission::Denied);
+        active.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+        origin.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+    }
 
     #[gpui::test]
     async fn test_notification_auto_dismiss_with_notifications_from_multiple_language_servers(
@@ -1454,5 +2548,156 @@ mod tests {
         // Advance time past the custom duration
         cx.executor().advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_language_server_prompt_deduplication(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_notification(NotificationId::unique::<()>(), cx, |cx| {
+                cx.new(|cx| simple_message_notification::MessageNotification::new("Unrelated", cx))
+            });
+        });
+
+        let long_message = "x".repeat(65536);
+        let prompts = [
+            ("server", PromptLevel::Warning, ""),
+            ("server", PromptLevel::Info, ""),
+            ("server", PromptLevel::Critical, ""),
+            ("other", PromptLevel::Warning, ""),
+            ("server", PromptLevel::Warning, "é🦀"),
+            ("server", PromptLevel::Warning, long_message.as_str()),
+            ("a", PromptLevel::Warning, "b:Warning:c"),
+            ("a:Warning:b", PromptLevel::Warning, "c"),
+        ];
+        for (index, (server, level, message)) in prompts.into_iter().enumerate() {
+            emit_language_server_prompt(&project, server, level, message, Vec::new(), cx);
+            let original_views =
+                workspace.read_with(cx, |workspace, _| workspace.notification_views());
+            assert_eq!(original_views.len(), index + 2);
+            emit_language_server_prompt(&project, server, level, message, Vec::new(), cx);
+            assert_eq!(
+                workspace.read_with(cx, |workspace, _| workspace.notification_views()),
+                original_views
+            );
+        }
+
+        workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+        let actions = vec![MessageActionItem {
+            title: String::from("Retry"),
+            properties: HashMap::default(),
+        }];
+        let mut expected_ids = Vec::new();
+        for (actions, should_show) in [
+            (actions.clone(), true),
+            (Vec::new(), true),
+            (Vec::new(), false),
+            (actions, true),
+        ] {
+            let id = emit_language_server_prompt(
+                &project,
+                "server",
+                PromptLevel::Warning,
+                "same message",
+                actions,
+                cx,
+            );
+            if should_show {
+                expected_ids.push(id);
+            }
+            assert_eq!(
+                workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+                expected_ids
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_language_server_prompt_deduplication_preserves_dismissal(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms = Some(1);
+            ProjectSettings::override_global(settings, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let emit_prompt = |cx: &mut VisualTestContext| {
+            emit_language_server_prompt(
+                &project,
+                "server",
+                PromptLevel::Warning,
+                "same message",
+                Vec::new(),
+                cx,
+            )
+        };
+        let notification_ids = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids())
+        };
+
+        let original_id = emit_prompt(cx);
+        cx.executor().advance_clock(Duration::from_micros(999));
+        emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![original_id]);
+        cx.executor().advance_clock(Duration::from_micros(1));
+        assert_eq!(notification_ids(cx), Vec::new());
+
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id.clone()]);
+        workspace.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx));
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id.clone()]);
+        workspace.update(cx, |workspace, cx| workspace.suppress_notification(&id, cx));
+        let id = emit_prompt(cx);
+        assert_eq!(notification_ids(cx), vec![id]);
+
+        workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+        cx.update(|_, cx| {
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings
+                .global_lsp_settings
+                .notifications
+                .dismiss_timeout_ms = Some(0);
+            ProjectSettings::override_global(settings, cx);
+        });
+        let id = emit_prompt(cx);
+        emit_prompt(cx);
+        cx.executor().advance_clock(Duration::from_millis(10000));
+        assert_eq!(notification_ids(cx), vec![id]);
+    }
+
+    fn emit_language_server_prompt(
+        project: &Entity<Project>,
+        server: &str,
+        level: PromptLevel,
+        message: &str,
+        actions: Vec<MessageActionItem>,
+        cx: &mut VisualTestContext,
+    ) -> NotificationId {
+        let request = LanguageServerPromptRequest::test(
+            level,
+            message.to_owned(),
+            actions,
+            server.to_owned(),
+        );
+        let id = NotificationId::composite::<LanguageServerPrompt>(request.id);
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::LanguageServerPrompt(request));
+        });
+        cx.run_until_parked();
+        id
     }
 }

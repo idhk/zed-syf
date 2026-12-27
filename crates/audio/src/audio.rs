@@ -1,14 +1,10 @@
-use std::time::Duration;
-
 use rodio::{ChannelCount, SampleRate, nz};
 
-pub const REPLAY_DURATION: Duration = Duration::from_secs(30);
 pub const SAMPLE_RATE: SampleRate = nz!(48000);
 pub const CHANNEL_COUNT: ChannelCount = nz!(2);
 
 mod audio_settings;
 pub use audio_settings::AudioSettings;
-pub use audio_settings::LIVE_SETTINGS;
 
 mod audio_pipeline;
 pub use audio_pipeline::Audio;
